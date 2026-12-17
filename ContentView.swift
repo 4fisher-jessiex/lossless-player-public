@@ -948,21 +948,46 @@ struct SettingsView: View {
     @State private var showClearCacheConfirm = false
     @State private var loginToast: LoginToast?
     @State private var loginToastTask: Task<Void, Never>?
+    /// 登录弹窗关闭后才弹的提示:弹窗盖着设置页时弹 toast 会被盖住
+    /// 并白白计时(实机没看到的根源),先存着,onDismiss 再显示
+    @State private var pendingLoginToast: LoginToast?
 
-    /// 弹一条登录提示,4.5 秒后自动消失(成功时弹窗还要 1.2 秒才关);
-    /// 新提示覆盖旧的并重新计时
+    /// 弹一条登录提示,5 秒后自动消失;新提示覆盖旧的并重新计时。
+    /// 只在设置页可见时调用(登录弹窗的结果先存 pending,关闭后弹)
     private func showLoginToast(_ message: String, _ kind: LoginToastKind) {
         loginToastTask?.cancel()
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
             loginToast = LoginToast(message: message, kind: kind)
         }
         loginToastTask = Task {
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 loginToast = nil
             }
         }
+    }
+
+    /// 登录弹窗关闭后把存着的提示弹出来(成功页已在弹窗内停留 1.5 秒)
+    private func flushPendingLoginToast() {
+        guard let pending = pendingLoginToast else { return }
+        pendingLoginToast = nil
+        // 等弹窗关闭动画走完再滑入,免得和 sheet 动画打架被吞
+        Task {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            showLoginToast(pending.message, pending.kind)
+        }
+    }
+
+    /// 已登录/已过期徽标,账号区一眼可见
+    private func loginBadge(expired: Bool) -> some View {
+        Text(expired ? "已过期" : "已登录")
+            .font(.caption2.bold())
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(expired ? Color.red : Theme.accent,
+                        in: Capsule())
     }
 
     var body: some View {
@@ -1022,9 +1047,12 @@ struct SettingsView: View {
                             .foregroundStyle(Theme.accent)
                             .frame(width: 28)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(qq.displayName)
-                                .font(.body)
-                                .foregroundStyle(Color(.label))
+                            HStack(spacing: 8) {
+                                Text(qq.displayName)
+                                    .font(.body)
+                                    .foregroundStyle(Color(.label))
+                                loginBadge(expired: qq.needsRelogin)
+                            }
                             Text(qq.needsRelogin
                                  ? "登录可能已过期,请重新扫码"
                                  : "已登录(\(qq.loginMethodText)) · VIP 歌可播,音质优先 FLAC")
@@ -1087,9 +1115,12 @@ struct SettingsView: View {
                             .foregroundStyle(Theme.accent)
                             .frame(width: 28)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(netease.displayName)
-                                .font(.body)
-                                .foregroundStyle(Color(.label))
+                            HStack(spacing: 8) {
+                                Text(netease.displayName)
+                                    .font(.body)
+                                    .foregroundStyle(Color(.label))
+                                loginBadge(expired: netease.needsRelogin)
+                            }
                             Text(netease.needsRelogin
                                  ? "登录可能已过期,请重新扫码"
                                  : "已登录 · VIP 歌可播,音质优先无损/Hi-Res")
@@ -1190,6 +1221,8 @@ struct SettingsView: View {
                 LoginToastView(toast: loginToast)
                     .padding(.top, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(10)
+                    .allowsHitTesting(false)
             }
         }
         .onAppear {
@@ -1207,15 +1240,17 @@ struct SettingsView: View {
                 showLoginToast("网易云登录已过期,请重新扫码登录", .warning)
             }
         }
-        .sheet(isPresented: $showQQLogin) {
+        .sheet(isPresented: $showQQLogin,
+               onDismiss: { flushPendingLoginToast() }) {
             QQLoginView { message, kind in
-                showLoginToast(message, kind)
+                pendingLoginToast = LoginToast(message: message, kind: kind)
             }
             .environmentObject(qq)
         }
-        .sheet(isPresented: $showNetEaseLogin) {
+        .sheet(isPresented: $showNetEaseLogin,
+               onDismiss: { flushPendingLoginToast() }) {
             NetEaseLoginView { message, kind in
-                showLoginToast(message, kind)
+                pendingLoginToast = LoginToast(message: message, kind: kind)
             }
             .environmentObject(netease)
         }
