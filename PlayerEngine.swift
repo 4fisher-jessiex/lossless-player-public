@@ -1,0 +1,1047 @@
+import Foundation
+import AVFoundation
+import MediaPlayer
+import UIKit
+
+/// 播放引擎:
+/// - 本地文件:AVAudioEngine + AVAudioPlayerNode + 5 段均衡器,FLAC 24/192 系统解码
+/// - Qobuz 云端曲目:AVPlayer 播 getFileUrl 的 FLAC 流(iOS 原生支持 FLAC
+///   编解码 + 渐进式 HTTP),同时让 QobuzDownloader 把文件下载缓存进音乐库;
+///   下完在当前位置无缝切回本地文件(均衡器恢复)。流播起不来(格式/网络)
+///   就降级:等缓存下完再播本地,界面显示「缓存中 x%」。
+/// 队列可混排本地歌和云端歌;下一首是云端歌时会提前预缓存。
+/// 播放进度单独一个发布对象:currentTime 每 0.1 秒变一次,
+/// 如果挂在 PlayerEngine 上,所有观察 player 的视图(整个首页!)
+/// 都会跟着每秒重渲染 10 次,滚动直接掉帧。
+/// 现在只有迷你条和播放页观察 progress,首页不受影响。
+@MainActor
+final class PlayerProgress: ObservableObject {
+    @Published var currentTime: TimeInterval = 0
+    @Published var duration: TimeInterval = 0
+    @Published var cacheProgress: Double?
+    @Published var isBuffering = false
+}
+
+@MainActor
+final class PlayerEngine: NSObject, ObservableObject {
+    @Published var currentTrack: Track?
+    @Published var isPlaying = false
+    /// 进度/缓冲状态(迷你条、播放页观察它;首页不观察,免得滚动掉帧)
+    let progress = PlayerProgress()
+    // 下面四个是引擎内部状态,改动时同步到 progress 发布;
+    // 本身不 @Published,免得带动整个界面重渲染
+    var currentTime: TimeInterval = 0 {
+        didSet { progress.currentTime = currentTime }
+    }
+    var duration: TimeInterval = 0 {
+        didSet { progress.duration = duration }
+    }
+    /// 云端曲目正在连接/缓冲(还没出声)
+    var isBuffering = false {
+        didSet { progress.isBuffering = isBuffering }
+    }
+    /// 当前云端曲目的缓存下载进度 0~1;nil = 没在缓存(本地歌或已下完)
+    var cacheProgress: Double? {
+        didSet { progress.cacheProgress = cacheProgress }
+    }
+    /// 换源兜底提示,如「网易云播不了,正在换 QQ音乐…」;nil = 没在换源
+    @Published var fallbackStatus: String?
+    /// 播放模式:顺序(列表循环)/随机/单曲循环,持久保存
+    enum PlayMode: String, CaseIterable {
+        case sequence, shuffle, repeatOne
+        var label: String {
+            switch self {
+            case .sequence: return "顺序"
+            case .shuffle: return "随机"
+            case .repeatOne: return "单曲循环"
+            }
+        }
+    }
+    @Published var playMode: PlayMode = .sequence {
+        didSet { UserDefaults.standard.set(playMode.rawValue, forKey: "playMode") }
+    }
+    var shuffle: Bool { playMode == .shuffle }
+    var repeatMode: RepeatMode { playMode == .repeatOne ? .one : .all }
+    @Published var eqGains: [Float] = [0, 0, 0, 0, 0] // 5 段增益 dB
+    @Published var errorMessage: String? // 格式不支持等提示
+    @Published private(set) var queueTracks: [Track] = [] // 播放队列(供队列页展示)
+    @Published private(set) var queuePosition: Int = 0
+
+    /// Qobuz 层(App 启动时注入):解析流地址、下载缓存、查本地文件
+    weak var qobuz: QobuzDownloader?
+    /// 多音源层(网易云/QQ/酷狗/咪咕,App 启动时注入):同上
+    weak var multi: MultiSourceStore?
+
+    /// 边听模式(设置存在 Qobuz 层,多音源共用同一设置)
+    private var streamMode: StreamCacheMode { qobuz?.streamMode ?? .download }
+
+    static let eqFrequencies: [Float] = [60, 230, 910, 3600, 14000]
+    static let eqPresets: [(name: String, gains: [Float])] = [
+        ("平直", [0, 0, 0, 0, 0]),
+        ("流行", [3, 1, -1, 2, 4]),
+        ("摇滚", [5, 3, -1, 3, 5]),
+        ("古典", [4, 2, 0, 2, 4]),
+        ("低音增强", [7, 5, 1, 0, 0]),
+        ("人声", [-2, 0, 4, 4, 1]),
+    ]
+
+    private let engine = AVAudioEngine()
+    private let playerNode = AVAudioPlayerNode()
+    private let eq = AVAudioUnitEQ(numberOfBands: 5)
+
+    private var queue: [Track] = []
+    private var queueIndex = 0
+    private var audioFile: AVAudioFile?
+    private var startFrame: AVAudioFramePosition = 0
+    private var generation = 0 // 防止 seek/切歌后旧的完成回调误触发下一首
+    private var consecutiveFailures = 0 // 连续播不了的曲目数,防止全队列损坏时递归爆栈
+    private var progressTimer: Timer?
+    private var anchorPosition: TimeInterval = 0 // 锚点位置(秒)
+    private var anchorDate: Date? // 锚点墙钟时刻;暂停时 nil
+    private var playHistory: [Track.ID] = [] // 随机模式上一首用
+    private var wasPlayingBeforeInterruption = false
+
+    // 云端流播状态
+    private var streamPlayer: AVPlayer?
+    private var streamItem: AVPlayerItem?
+    private var streamStatusObservation: NSKeyValueObservation?
+    private var streamEndObserver: NSObjectProtocol?
+    private var streamStartedAt: Date? // 流播开始时刻,超时没出声就降级等缓存
+    private var streamDidStartPlaying = false
+    private var waitingForCache = false // 流播失败,等缓存下完播本地
+    private var cacheFailed = false // 本次尝试缓存已失败(等流播结果定夺)
+    // 换源兜底链:attempt 每换一家音源 +1,失败信号只认当前 attempt,
+    // 缓存失败/流失败/超时先后都来也只触发一次换源
+    private var attemptCounter = 0
+    private var lastFailedAttempt = -1
+    private var triedSources: Set<TrackSource> = [] // 这首歌已经试过的音源
+    private var userPausedWhileBuffering = false
+
+    private var isStreaming: Bool { streamPlayer != nil }
+
+    override init() {
+        super.init()
+        setupAudioSession()
+        setupEngine()
+        setupRemoteCommands()
+        observeInterruptions()
+        loadEQ()
+        if let raw = UserDefaults.standard.string(forKey: "playMode"),
+           let mode = PlayMode(rawValue: raw) {
+            playMode = mode
+        }
+    }
+
+    // MARK: - 初始化
+
+    private func setupAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
+    }
+
+    private func setupEngine() {
+        engine.attach(playerNode)
+        engine.attach(eq)
+        for (i, band) in eq.bands.enumerated() {
+            band.filterType = .parametric
+            band.frequency = Self.eqFrequencies[i]
+            band.bandwidth = 1.0
+            band.gain = 0
+            band.bypass = false
+        }
+        engine.connect(playerNode, to: eq, format: nil)
+        engine.connect(eq, to: engine.mainMixerNode, format: nil)
+        engine.prepare()
+    }
+
+    private func observeInterruptions() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            Task { @MainActor in
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                    if self.isPlaying { self.pause() }
+                case .ended:
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    if self.wasPlayingBeforeInterruption { self.resume() }
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
+    // MARK: - 播放控制
+
+    func play(track: Track, in list: [Track]) {
+        playHistory = []
+        queue = list
+        queueIndex = list.firstIndex(of: track) ?? 0
+        startCurrent()
+    }
+
+    /// 从队列页点选某一首(保持原队列)
+    func playQueueItem(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        pushHistory()
+        queueIndex = index
+        startCurrent()
+    }
+
+    private func pushHistory() {
+        guard let current = currentTrack else { return }
+        if playHistory.last != current.id { playHistory.append(current.id) }
+        if playHistory.count > 100 { playHistory.removeFirst(playHistory.count - 100) }
+    }
+
+    // MARK: - 队列编辑(拖拽排序/移除,不删文件)
+
+    func moveQueue(from source: IndexSet, to destination: Int) {
+        let currentID = currentTrack?.id
+        queue.move(fromOffsets: source, toOffset: destination)
+        if let currentID, let idx = queue.firstIndex(where: { $0.id == currentID }) {
+            queueIndex = idx
+        }
+        queueTracks = queue
+        queuePosition = queueIndex
+    }
+
+    func removeQueueItem(at offsets: IndexSet) {
+        let removingCurrent = offsets.contains(queueIndex)
+        let currentID = currentTrack?.id
+        queue.remove(atOffsets: offsets)
+        queueTracks = queue
+        if queue.isEmpty {
+            queueIndex = 0
+            queuePosition = 0
+            currentTrack = nil
+            stop()
+            return
+        }
+        if removingCurrent {
+            queueIndex = min(queueIndex, queue.count - 1)
+            startCurrent()
+        } else if let currentID, let idx = queue.firstIndex(where: { $0.id == currentID }) {
+            queueIndex = idx
+            queuePosition = idx
+        }
+    }
+
+    func togglePlayPause() {
+        isPlaying ? pause() : resume()
+    }
+
+    func pause() {
+        if isBuffering && !isPlaying {
+            // 还没出声就按暂停:记住,流/缓存就绪后不要自动出声
+            userPausedWhileBuffering = true
+            return
+        }
+        tick() // 先把当前位置定格
+        anchorPosition = currentTime
+        anchorDate = nil
+        if let streamPlayer {
+            streamPlayer.pause()
+        } else {
+            playerNode.pause()
+        }
+        isPlaying = false
+        stopTimer()
+        updateNowPlaying()
+    }
+
+    func resume() {
+        guard currentTrack != nil else { return }
+        userPausedWhileBuffering = false
+        if isBuffering && !isStreaming && !waitingForCache {
+            return // 还在解析/匹配,等它就绪自动播
+        }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if let streamPlayer {
+            streamPlayer.play()
+        } else if waitingForCache {
+            return // 等缓存下完自动播
+        } else {
+            if !engine.isRunning { try? engine.start() }
+            playerNode.play()
+        }
+        isPlaying = true
+        anchorPosition = currentTime
+        anchorDate = Date()
+        startTimer()
+        updateNowPlaying()
+    }
+
+    func next(manual: Bool = true) {
+        guard !queue.isEmpty else { return }
+        if !manual && playMode == .repeatOne {
+            startCurrent()
+            return
+        }
+        pushHistory()
+        if playMode == .shuffle && queue.count > 1 {
+            var nextIndex = queueIndex
+            while nextIndex == queueIndex { nextIndex = Int.random(in: 0..<queue.count) }
+            queueIndex = nextIndex
+        } else {
+            queueIndex = (queueIndex + 1) % queue.count
+        }
+        startCurrent()
+    }
+
+    func previous() {
+        guard !queue.isEmpty else { return }
+        if currentTime > 3 {
+            seek(to: 0)
+            return
+        }
+        if playMode == .shuffle {
+            // 回到刚才播的那首(历史栈)
+            while let lastID = playHistory.popLast() {
+                if let idx = queue.firstIndex(where: { $0.id == lastID }), idx != queueIndex {
+                    queueIndex = idx
+                    startCurrent()
+                    return
+                }
+            }
+        }
+        queueIndex = (queueIndex - 1 + queue.count) % queue.count
+        startCurrent()
+    }
+
+    func stop() {
+        generation += 1
+        attemptCounter += 1 // 作废在途的换源/失败信号
+        teardownStream()
+        playerNode.stop()
+        isPlaying = false
+        isBuffering = false
+        cacheProgress = nil
+        fallbackStatus = nil
+        triedSources = []
+        waitingForCache = false
+        cacheFailed = false
+        currentTime = 0
+        anchorPosition = 0
+        anchorDate = nil
+        stopTimer()
+        updateNowPlaying()
+    }
+
+    func seek(to time: TimeInterval) {
+        guard time.isFinite else { return }
+        let clamped = min(max(time, 0), max(duration - 0.05, 0))
+        if let streamPlayer {
+            // 流播 seek:给 0.5 秒容差换速度;缓存切本地后 seek 精确
+            streamPlayer.seek(
+                to: CMTime(seconds: clamped, preferredTimescale: 600),
+                toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+                toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600))
+            currentTime = clamped
+            anchorPosition = clamped
+            anchorDate = isPlaying ? Date() : nil
+            updateNowPlaying()
+            return
+        }
+        if currentTrack?.isCloud == true {
+            // 还在匹配/等缓存:先记下位置,切本地后从这里播
+            currentTime = clamped
+            anchorPosition = clamped
+            return
+        }
+        guard let file = audioFile else { return }
+        // 夹到结尾前一点:seek 到 duration 时 remaining=0,没有完成回调会卡在播放态
+        let wasPlaying = isPlaying
+        schedule(from: clamped, file: file)
+        currentTime = clamped
+        anchorPosition = clamped
+        anchorDate = wasPlaying ? Date() : nil
+        if wasPlaying {
+            if !engine.isRunning { try? engine.start() }
+            playerNode.play()
+        }
+        updateNowPlaying()
+    }
+
+    // MARK: - 切歌调度
+
+    private func startCurrent() {
+        guard queue.indices.contains(queueIndex) else { return }
+        generation += 1
+        let gen = generation
+        teardownStream()
+        playerNode.stop()
+        audioFile = nil
+        queueTracks = queue
+        queuePosition = queueIndex
+        var track = queue[queueIndex]
+        currentTrack = track
+        currentTime = 0
+        duration = track.duration
+        isPlaying = false
+        isBuffering = false
+        cacheProgress = nil
+        fallbackStatus = nil
+        triedSources = []
+        waitingForCache = false
+        cacheFailed = false
+        userPausedWhileBuffering = false
+        anchorPosition = 0
+        anchorDate = nil
+
+        // 云端歌但本地已有缓存文件:直接播本地(按音源查各自索引)
+        if track.isCloud, let local = localFileURL(for: track) {
+            track.url = local
+            queue[queueIndex] = track
+            queueTracks = queue
+            currentTrack = track
+        }
+
+        if track.isCloud {
+            startCloudTrack(track, generation: gen)
+        } else {
+            startLocalTrack(track, from: 0, autoplay: true)
+        }
+        precacheNext()
+        updateNowPlaying()
+    }
+
+    /// 下一首是云端歌时提前下载缓存,轮到它时直接播本地/秒开
+    private func precacheNext() {
+        guard playMode == .sequence, queue.count > 1,
+              streamMode != .streamOnly else { return }
+        let nextTrack = queue[(queueIndex + 1) % queue.count]
+        guard nextTrack.isCloud, localFileURL(for: nextTrack) == nil else { return }
+        if nextTrack.effectiveSource.isMultiSource {
+            multi?.cacheTrack(nextTrack, mode: streamMode, priority: false) { _ in }
+        } else if let qobuz, nextTrack.qobuzId != nil {
+            qobuz.cacheTrack(qTrack(from: nextTrack), priority: false) { _ in }
+        }
+    }
+
+    /// 云端歌本地已有文件(已下载/缓存)则返回,按音源查各自索引
+    private func localFileURL(for track: Track) -> URL? {
+        if track.effectiveSource.isMultiSource {
+            return multi?.localFileURL(key: track.id)
+        }
+        if let qid = track.qobuzId {
+            return qobuz?.localFileURL(forTrackId: qid)
+        }
+        return nil
+    }
+
+    private func qTrack(from track: Track) -> QTrack {
+        QTrack(id: track.qobuzId ?? "",
+               title: track.title,
+               trackNumber: nil,
+               performerName: track.artist)
+    }
+
+    // MARK: 本地播放
+
+    private func startLocalTrack(_ track: Track, from startTime: TimeInterval, autoplay: Bool) {
+        guard let file = try? AVAudioFile(forReading: track.url), file.length > 0 else {
+            handleUnplayable(track)
+            return
+        }
+        consecutiveFailures = 0
+        audioFile = file
+        duration = Double(file.length) / file.processingFormat.sampleRate
+
+        // 按文件格式重连,保证 24/192 等采样率正确。
+        // 必须先停引擎再改图,且 EQ 输出端也要一起重连到同一格式:
+        // 只改 player->EQ 时 EQ 输入 192k、输出还停在硬件 48k,
+        // 格式不一致 connect/start 会抛 ObjC 异常直接崩(try? 抓不住);
+        // mainMixerNode 负责把文件采样率转到硬件采样率。
+        playerNode.stop()
+        engine.stop()
+        engine.disconnectNodeOutput(playerNode)
+        engine.disconnectNodeOutput(eq)
+        engine.connect(playerNode, to: eq, format: file.processingFormat)
+        engine.connect(eq, to: engine.mainMixerNode, format: file.processingFormat)
+        engine.prepare()
+
+        schedule(from: startTime, file: file)
+        currentTime = startTime
+        anchorPosition = startTime
+        if autoplay {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if !engine.isRunning { try? engine.start() }
+            playerNode.play()
+            isPlaying = true
+            anchorDate = Date()
+            startTimer()
+        } else {
+            isPlaying = false
+            anchorDate = nil
+        }
+        isBuffering = false
+        updateNowPlaying()
+    }
+
+    private func handleUnplayable(_ track: Track) {
+        // 播不了就跳下一首;但全队列都播不了时必须停下,
+        // 否则 next() -> startCurrent() 无限递归爆栈
+        consecutiveFailures += 1
+        if queue.count > 1 && consecutiveFailures < queue.count {
+            next()
+        } else {
+            consecutiveFailures = 0
+            generation += 1 // 作废旧的完成回调
+            attemptCounter += 1
+            teardownStream()
+            playerNode.stop()
+            isPlaying = false
+            isBuffering = false
+            cacheProgress = nil
+            fallbackStatus = nil
+            stopTimer()
+            updateNowPlaying()
+            if track.isCloud {
+                let tried = TrackSource.fallbackOrder
+                    .filter { triedSources.contains($0) }
+                    .map(\.label)
+                    .joined(separator: "、")
+                errorMessage = "「\(track.title)」在\(tried.isEmpty ? track.effectiveSource.label : tried)"
+                    + "上都没找到能播的(可能是 VIP/无版权,或网络问题)。"
+            } else {
+                errorMessage = "「\(track.title)」的格式（\(track.url.pathExtension.uppercased())）iPhone 系统解不了，播不了。可以先转成 FLAC 再导入。"
+            }
+        }
+    }
+
+    // MARK: 云端边下边播 + 换源兜底链
+    //
+    // 很多歌某一家没版权/VIP 播不了。任一音源失败时不直接放弃,
+    // 按 Qobuz->网易云->QQ->酷狗->咪咕 顺序依次去其他家(Qobuz 优先,
+    // 私人服务器的歌播不了也先换 Qobuz)搜同名同歌手匹配播放,
+    // 五家都试完才提示播不了跳下一首。
+    // 界面同步显示「XX播不了,正在换 YY…」(fallbackStatus)。
+
+    private func startCloudTrack(_ track: Track, generation gen: Int) {
+        attemptCounter += 1
+        let attempt = attemptCounter
+        cacheFailed = false
+        waitingForCache = false
+        triedSources.insert(track.effectiveSource)
+        if track.effectiveSource.isMultiSource {
+            startMultiTrack(track, generation: gen, attempt: attempt)
+            return
+        }
+        guard let qobuz else {
+            handleSourceFailure(track, generation: gen, attempt: attempt)
+            return
+        }
+        isBuffering = true
+        startTimer() // 缓存进度/流播超时靠 tick 推进
+        Task { @MainActor in
+            var track = track
+            // 榜单歌还没有 Qobuz id:先搜同名同歌手匹配
+            if track.qobuzId == nil {
+                guard let matched = await qobuz.resolveTrack(
+                    title: track.title, artist: track.artist, quiet: true) else {
+                    guard self.generation == gen else { return }
+                    // Qobuz 没匹配上:走兜底链去其他音源找
+                    self.handleSourceFailure(track, generation: gen, attempt: attempt)
+                    return
+                }
+                guard self.generation == gen, self.attemptCounter == attempt
+                else { return }
+                track.qobuzId = matched.id
+                track.sourceId = matched.id
+                if track.duration <= 0, let d = matched.duration {
+                    track.duration = TimeInterval(d)
+                    self.duration = track.duration
+                }
+                if track.album.isEmpty || track.album == "未知专辑" {
+                    track.album = matched.album?.title ?? track.album
+                }
+                if track.coverURL == nil {
+                    track.coverURL = matched.album?.image?.bestURL
+                }
+                self.updateQueueTrack(track)
+                // 匹配到的歌本地可能早下过
+                if let local = qobuz.localFileURL(forTrackId: matched.id) {
+                    track.url = local
+                    self.updateQueueTrack(track)
+                    self.fallbackStatus = nil
+                    self.startLocalTrack(track, from: 0,
+                                         autoplay: !self.userPausedWhileBuffering)
+                    return
+                }
+            }
+            guard let qid = track.qobuzId else { return }
+
+            // 1) 按边听模式存歌:下载进库 / 缓存到 Cache,下完若还在流播
+            //    这首,在当前位置切本地文件续播。纯流媒体模式不存,只流播。
+            if streamMode != .streamOnly {
+                qobuz.cacheTrack(self.qTrack(from: track), priority: true) { [weak self] localURL in
+                    Task { @MainActor in
+                        guard let self, self.generation == gen,
+                              self.attemptCounter == attempt else { return }
+                        self.cacheProgress = nil
+                        if let localURL {
+                            self.switchToLocalFile(localURL, trackKey: track.id)
+                        } else {
+                            self.cacheFailed = true
+                            if self.waitingForCache {
+                                // 流也失败了、缓存也失败:换下一家音源
+                                self.handleSourceFailure(track, generation: gen,
+                                                         attempt: attempt)
+                            }
+                            // 流还在试/已出声:等流播结果定夺,不打扰
+                        }
+                    }
+                }
+                self.cacheProgress = qobuz.cacheFraction(forTrackId: qid) ?? 0
+            }
+
+            // 2) 同时拿流地址用 AVPlayer 边下边播
+            do {
+                let (streamURL, formatId) = try await qobuz.streamURL(trackId: qid)
+                guard self.generation == gen, self.attemptCounter == attempt
+                else { return }
+                track.qualityText = formatId == "5" ? "MP3 320kbps" : "FLAC"
+                self.currentTrack = track
+                self.beginStreaming(url: streamURL, generation: gen, attempt: attempt)
+            } catch {
+                guard self.generation == gen, self.attemptCounter == attempt
+                else { return }
+                self.streamAddressFailed(track, generation: gen, attempt: attempt)
+            }
+        }
+    }
+
+    /// 网易云/QQ/酷狗/咪咕边下边播:和 Qobuz 同一套三模式逻辑。
+    /// 本音源播不了时走兜底链,依次去其他家找同名歌。
+    private func startMultiTrack(_ track: Track, generation gen: Int, attempt: Int) {
+        guard let multi else {
+            handleSourceFailure(track, generation: gen, attempt: attempt)
+            return
+        }
+        isBuffering = true
+        startTimer()
+        // 1) 按边听模式存歌(下载进库/缓存/纯流不存)
+        if streamMode != .streamOnly {
+            multi.cacheTrack(track, mode: streamMode, priority: true) { [weak self] localURL in
+                Task { @MainActor in
+                    guard let self, self.generation == gen,
+                          self.attemptCounter == attempt else { return }
+                    self.cacheProgress = nil
+                    if let localURL {
+                        self.switchToLocalFile(localURL, trackKey: track.id)
+                    } else {
+                        self.cacheFailed = true
+                        if self.waitingForCache {
+                            self.handleSourceFailure(track, generation: gen,
+                                                     attempt: attempt)
+                        }
+                    }
+                }
+            }
+            cacheProgress = multi.cacheFraction(key: track.id) ?? 0
+        }
+        // 2) 同时拿流地址边下边播
+        Task { @MainActor in
+            do {
+                let (streamURL, quality, _) =
+                    try await MultiSourceService.streamURL(for: track)
+                guard self.generation == gen, self.attemptCounter == attempt
+                else { return }
+                var updated = track
+                updated.qualityText = quality
+                self.updateQueueTrack(updated)
+                self.beginStreaming(url: streamURL, generation: gen, attempt: attempt)
+            } catch {
+                guard self.generation == gen, self.attemptCounter == attempt
+                else { return }
+                self.streamAddressFailed(track, generation: gen, attempt: attempt)
+            }
+        }
+    }
+
+    /// 拿不到流地址:纯流模式或缓存已失败 -> 直接换源;
+    /// 否则等缓存结果(下完切本地,失败在缓存回调里换源)
+    private func streamAddressFailed(_ track: Track, generation gen: Int,
+                                     attempt: Int) {
+        if streamMode == .streamOnly || cacheFailed {
+            handleSourceFailure(track, generation: gen, attempt: attempt)
+        } else {
+            waitingForCache = true
+            isBuffering = true
+        }
+    }
+
+    private func updateQueueTrack(_ track: Track) {
+        if queue.indices.contains(queueIndex) {
+            queue[queueIndex] = track
+            queueTracks = queue
+        }
+        currentTrack = track
+    }
+
+    /// 本音源播不了:按兜底链顺序去下一家没试过的音源找同名同歌手,
+    /// 找到就换过去播(那家再失败会继续往下换);五家都试完才
+    /// 报播不了跳下一首。同一 attempt 的多个失败信号只处理一次。
+    private func handleSourceFailure(_ track: Track, generation gen: Int,
+                                     attempt: Int) {
+        guard generation == gen, attemptCounter == attempt,
+              lastFailedAttempt != attempt else { return }
+        // 已经在流播出声就别换了(缓存失败不该打断播放)
+        guard !streamDidStartPlaying else { return }
+        lastFailedAttempt = attempt
+        triedSources.insert(track.effectiveSource)
+        isBuffering = true
+        waitingForCache = false
+        cacheProgress = nil
+        teardownStream()
+
+        let failedLabel = track.effectiveSource.label
+        let remaining = TrackSource.fallbackOrder
+            .filter { !triedSources.contains($0) }
+        guard !remaining.isEmpty else {
+            isBuffering = false
+            fallbackStatus = nil
+            handleUnplayable(track)
+            return
+        }
+        Task { @MainActor in
+            for source in remaining {
+                guard self.generation == gen else { return }
+                self.fallbackStatus =
+                    "\(failedLabel)播不了,正在换\(source.label)…"
+                self.triedSources.insert(source)
+                if let switched = await self.resolveOnSource(
+                    source, original: track) {
+                    guard self.generation == gen else { return }
+                    self.updateQueueTrack(switched)
+                    // 那家本地可能早下过/缓存过
+                    if let local = self.localFileURL(for: switched) {
+                        var localTrack = switched
+                        localTrack.url = local
+                        self.updateQueueTrack(localTrack)
+                        self.fallbackStatus = nil
+                        self.startLocalTrack(
+                            localTrack, from: 0,
+                            autoplay: !self.userPausedWhileBuffering)
+                        return
+                    }
+                    self.startCloudTrack(switched, generation: gen)
+                    return
+                }
+            }
+            guard self.generation == gen else { return }
+            self.isBuffering = false
+            self.fallbackStatus = nil
+            self.handleUnplayable(track)
+        }
+    }
+
+    /// 在指定音源搜同名同歌手,匹配上就组装成该音源的云端曲目
+    private func resolveOnSource(_ source: TrackSource,
+                                 original: Track) async -> Track? {
+        if source == .qobuz {
+            guard let qobuz, qobuz.isLoggedIn,
+                  let matched = await qobuz.resolveTrack(
+                    title: original.title, artist: original.artist, quiet: true)
+            else { return nil }
+            var switched = original
+            switched.source = .qobuz
+            switched.sourceId = matched.id
+            switched.sourceExtra = nil
+            switched.qobuzId = matched.id
+            switched.url = URL(string: "qobuz://track/\(matched.id)")!
+            switched.qualityText = "Qobuz"
+            if switched.duration <= 0, let d = matched.duration {
+                switched.duration = TimeInterval(d)
+            }
+            if switched.album.isEmpty || switched.album == "未知专辑" {
+                switched.album = matched.album?.title ?? switched.album
+            }
+            if switched.coverURL == nil {
+                switched.coverURL = matched.album?.image?.bestURL
+            }
+            return switched
+        }
+        guard source.isMultiSource,
+              let matched = await MultiSourceService.resolveMatch(
+                source: source, title: original.title,
+                artist: original.artist) else { return nil }
+        var switched = matched.playerTrack
+        // 保留原曲目的专辑/封面/时长(榜单信息通常更全),缺了才用匹配结果的
+        if !original.album.isEmpty, original.album != "未知专辑" {
+            switched.album = original.album
+        }
+        if let cover = original.coverURL { switched.coverURL = cover }
+        if original.duration > 0 { switched.duration = original.duration }
+        if let coverData = original.coverData {
+            switched.coverData = coverData
+        }
+        return switched
+    }
+
+    private func beginStreaming(url: URL, generation gen: Int, attempt: Int) {
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = true
+        streamPlayer = player
+        streamItem = item
+        streamStartedAt = Date()
+        streamDidStartPlaying = false
+
+        streamStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.generation == gen,
+                      self.attemptCounter == attempt,
+                      self.streamItem === item else { return }
+                if item.status == .failed {
+                    self.teardownStream()
+                    if self.streamMode == .streamOnly || self.cacheFailed {
+                        // 没缓存可等:走兜底链换下一家音源
+                        if let track = self.currentTrack {
+                            self.handleSourceFailure(track, generation: gen,
+                                                     attempt: attempt)
+                        }
+                    } else {
+                        // 流播起不来:降级等缓存下完播本地
+                        self.waitingForCache = true
+                        self.isBuffering = true
+                    }
+                }
+            }
+        }
+        streamEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == gen, self.isPlaying else { return }
+                self.next(manual: false)
+            }
+        }
+
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if !userPausedWhileBuffering {
+            player.play()
+            isPlaying = true
+            anchorPosition = currentTime
+            anchorDate = Date()
+        }
+        updateNowPlaying()
+    }
+
+    /// 缓存下完:流播中切本地文件,在当前位置续播(均衡器随之恢复)
+    private func switchToLocalFile(_ localURL: URL, trackKey: String) {
+        guard var track = currentTrack, track.id == trackKey else { return }
+        let position = currentTime
+        // 等缓存时 isPlaying 是 false,但用户没按过暂停就该自动出声
+        let wasPlaying = (isPlaying || waitingForCache || isBuffering)
+            && !userPausedWhileBuffering
+        teardownStream()
+        waitingForCache = false
+        fallbackStatus = nil
+        track.url = localURL
+        if queue.indices.contains(queueIndex) {
+            queue[queueIndex] = track
+            queueTracks = queue
+        }
+        currentTrack = track
+        startLocalTrack(track, from: position, autoplay: wasPlaying)
+    }
+
+    private func teardownStream() {
+        streamStatusObservation?.invalidate()
+        streamStatusObservation = nil
+        if let streamEndObserver {
+            NotificationCenter.default.removeObserver(streamEndObserver)
+            self.streamEndObserver = nil
+        }
+        streamPlayer?.pause()
+        streamPlayer?.replaceCurrentItem(with: nil)
+        streamPlayer = nil
+        streamItem = nil
+        streamStartedAt = nil
+        streamDidStartPlaying = false
+    }
+
+    // MARK: - 内部调度
+
+    private func schedule(from time: TimeInterval, file: AVAudioFile) {
+        generation += 1
+        let gen = generation
+        playerNode.stop()
+        let sampleRate = file.processingFormat.sampleRate
+        // 夹住起始帧:负数/越界/NaN 转 AVAudioFramePosition 会 trap
+        let safeTime = time.isFinite ? max(time, 0) : 0
+        startFrame = min(AVAudioFramePosition(safeTime * sampleRate), max(file.length - 1, 0))
+        let remaining = file.length - startFrame
+        guard remaining > 0 else { return }
+        playerNode.scheduleSegment(
+            file,
+            startingFrame: startFrame,
+            // 超长文件 remaining 可能超过 UInt32 上限,直接转 AVAudioFrameCount 会 trap
+            frameCount: AVAudioFrameCount(min(remaining, Int64(UInt32.max))),
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == gen, self.isPlaying else { return }
+                self.next(manual: false)
+            }
+        }
+    }
+
+    private func startTimer() {
+        stopTimer()
+        // 0.1 秒刷新 + common 模式:拖动/滚动时也不停摆,进度平滑
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
+    }
+
+    private func stopTimer() {
+        progressTimer?.invalidate()
+        progressTimer = nil
+    }
+
+    private func tick() {
+        // 云端:更新缓存进度;流播出声后关掉缓冲状态;超时没出声降级等缓存
+        if let track = currentTrack, track.isCloud {
+            let fraction: Double?
+            if track.effectiveSource.isMultiSource {
+                fraction = multi?.cacheFraction(key: track.id)
+            } else if let qid = track.qobuzId {
+                fraction = qobuz?.cacheFraction(forTrackId: qid)
+            } else {
+                fraction = nil
+            }
+            if let fraction {
+                cacheProgress = fraction
+            }
+        }
+        if let streamPlayer, let item = streamItem {
+            let t = streamPlayer.currentTime().seconds
+            if t.isFinite, t > 0 {
+                if !streamDidStartPlaying {
+                    streamDidStartPlaying = true
+                    isBuffering = false
+                    fallbackStatus = nil // 换源成功出声,提示撤掉
+                    consecutiveFailures = 0
+                }
+                if isPlaying { currentTime = min(t, max(duration, t)) }
+            }
+            let itemDuration = item.duration.seconds
+            if itemDuration.isFinite, itemDuration > 0 {
+                duration = itemDuration
+            }
+            if !streamDidStartPlaying, let started = streamStartedAt,
+               Date().timeIntervalSince(started) > 15 {
+                // 15 秒还没出声(多半是流格式/网络问题):降级等缓存;
+                // 纯流媒体或缓存已失败没得等,走兜底链换下一家
+                let timedOutTrack = currentTrack
+                teardownStream()
+                if streamMode == .streamOnly || cacheFailed {
+                    if let timedOutTrack {
+                        handleSourceFailure(timedOutTrack,
+                                            generation: generation,
+                                            attempt: attemptCounter)
+                    }
+                } else {
+                    waitingForCache = true
+                    isBuffering = true
+                }
+            }
+            return
+        }
+        // 本地:锚点+墙钟计算,不依赖 lastRenderTime(暂停/seek 后常为 nil 或跳变)
+        guard isPlaying, let anchorDate else { return }
+        let elapsed = anchorPosition + Date().timeIntervalSince(anchorDate)
+        currentTime = min(max(elapsed, 0), duration)
+    }
+
+    // MARK: - 均衡器
+
+    func setEQGain(band: Int, gain: Float) {
+        guard eqGains.indices.contains(band) else { return }
+        eqGains[band] = gain
+        eq.bands[band].gain = gain
+        saveEQ()
+    }
+
+    func applyEQPreset(_ gains: [Float]) {
+        for (i, gain) in gains.enumerated() where eqGains.indices.contains(i) {
+            eqGains[i] = gain
+            eq.bands[i].gain = gain
+        }
+        saveEQ()
+    }
+
+    private func saveEQ() {
+        UserDefaults.standard.set(eqGains, forKey: "eqGains")
+    }
+
+    private func loadEQ() {
+        if let saved = UserDefaults.standard.array(forKey: "eqGains") as? [Float],
+           saved.count == eqGains.count {
+            applyEQPreset(saved)
+        }
+    }
+
+    // MARK: - 锁屏 / 远程控制
+
+    private func setupRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.resume() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.next() }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.previous() }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let time = event.positionTime
+            Task { @MainActor in self?.seek(to: time) }
+            return .success
+        }
+    }
+
+    private func updateNowPlaying() {
+        guard let track = currentTrack else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album,
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+        ]
+        if let image = track.coverImage {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
