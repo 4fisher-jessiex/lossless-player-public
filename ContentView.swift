@@ -1192,7 +1192,11 @@ struct SettingsView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .onAppear { cacheSize = qobuz.cacheSizeBytes() }
+        .onAppear {
+            cacheSize = qobuz.cacheSizeBytes()
+            // 设置页打开就实际校验网易云登录态,失效立刻提示重扫
+            Task { await netease.validateLogin() }
+        }
         .onChange(of: qq.needsRelogin) { _, needs in
             if needs {
                 showLoginToast("QQ 音乐登录已过期,请重新扫码登录", .warning)
