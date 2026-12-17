@@ -920,6 +920,8 @@ struct QQLoginView: View {
     /// Picker 只绑本地状态,切换动作在 onChange 里做,
     /// 避免 Picker set 同步改 model 的 @Published 导致视图更新重入。
     @State private var selectedMethod: QQLoginMethod = .wechat
+    /// 成功页开关:刚登录成功、或打开时已是登录态,都明确显示成功页
+    @State private var showSuccessPage = false
 
     var body: some View {
         NavigationStack {
@@ -933,10 +935,13 @@ struct QQLoginView: View {
                 .pickerStyle(.segmented)
 
                 Spacer()
-                if qq.isLoggedIn, model.status == .success {
+                if showSuccessPage {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 64))
+                        .font(.system(size: 80))
                         .foregroundStyle(Theme.accent)
+                    Text("QQ 音乐登录成功")
+                        .font(.title2.bold())
+                        .foregroundStyle(Color(.label))
                     Text("已登录 \(qq.displayName)")
                         .font(.headline)
                         .foregroundStyle(Color(.label))
@@ -973,7 +978,11 @@ struct QQLoginView: View {
             }
             .onAppear {
                 selectedMethod = model.method
-                if !qq.isLoggedIn { model.start() }
+                if qq.isLoggedIn, !qq.needsRelogin {
+                    showSuccessPage = true
+                } else {
+                    model.start()
+                }
             }
             .onChange(of: selectedMethod) { _, newValue in
                 model.switchMethod(newValue)
@@ -982,11 +991,13 @@ struct QQLoginView: View {
             .onChange(of: model.status) { _, newValue in
                 switch newValue {
                 case .success:
-                    // 先把成功提示交给设置页,弹窗关掉后立刻能看到
+                    // 弹窗内先显示成功页停留 1.5 秒,再关弹窗;
+                    // toast 由设置页在弹窗关闭后弹出,不会被弹窗盖住计时
+                    showSuccessPage = true
                     onResult?("QQ 音乐登录成功(\(model.method.label))· VIP 歌可播",
                               .success)
                     Task {
-                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
                         dismiss()
                     }
                 case .failed(let message):
