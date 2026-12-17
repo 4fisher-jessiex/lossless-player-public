@@ -439,15 +439,20 @@ struct NetEaseLoginView: View {
     @EnvironmentObject var netease: NetEaseStore
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = NetEaseQRLoginModel()
+    /// 成功页开关:刚登录成功、或打开时已是登录态,都明确显示成功页
+    @State private var showSuccessPage = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
                 Spacer()
-                if netease.isLoggedIn, model.status == .success {
+                if showSuccessPage {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 64))
+                        .font(.system(size: 80))
                         .foregroundStyle(Theme.accent)
+                    Text("网易云登录成功")
+                        .font(.title2.bold())
+                        .foregroundStyle(Color(.label))
                     Text("已登录 \(netease.displayName)")
                         .font(.headline)
                         .foregroundStyle(Color(.label))
@@ -483,18 +488,25 @@ struct NetEaseLoginView: View {
                 }
             }
             .onAppear {
-                if !netease.isLoggedIn { model.start() }
+                if netease.isLoggedIn, !netease.needsRelogin {
+                    // 已是登录态:直接显示成功页,别转圈装没登录
+                    showSuccessPage = true
+                } else {
+                    model.start()
+                }
             }
             .onDisappear { model.stop() }
             .onChange(of: model.status) { _, newValue in
                 switch newValue {
                 case .success:
-                    // 先把成功提示交给设置页,弹窗关掉后立刻能看到
+                    // 弹窗内先显示成功页停留 1.5 秒,再关弹窗;
+                    // toast 由设置页在弹窗关闭后弹出,不会被弹窗盖住计时
+                    showSuccessPage = true
                     let name = netease.nickname.isEmpty
                         ? "" : " · \(netease.nickname)"
                     onResult?("网易云登录成功\(name)· VIP 歌可播", .success)
                     Task {
-                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
                         dismiss()
                     }
                 case .failed(let message):
