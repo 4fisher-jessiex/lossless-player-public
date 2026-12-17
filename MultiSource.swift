@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import CommonCrypto
 
 // MARK: - 多音源(网易云 / QQ 音乐 / 酷狗 / 咪咕)
 //
@@ -139,6 +140,102 @@ enum MultiSourceService {
             NetEaseStore.shared.markNeedsRelogin()
         }
         return dict
+    }
+
+    // MARK: 网易云 eapi(会员完整版播放地址走这条)
+    //
+    // 明文 /api/song/enhance/player/url/v1 不认网页扫码的 MUSIC_U,
+    // 登录了也只给试听片段(freeTrialInfo)——wf 实机「只能听一半」
+    // 就是这个。开源实现(NeteaseCloudMusicApi song_url_v1 / yt-dlp)
+    // 走 interface3.music.163.com/eapi + AES-128-ECB 加密参数,
+    // body 里 header 带 MUSIC_U,服务端才认会员态给完整版。
+
+    /// eapi 请求:apiPath 形如 /api/song/enhance/player/url/v1
+    private static func neteaseEAPI(
+        _ apiPath: String, body: [String: Any]) async -> [String: Any]? {
+        let (musicU, csrf) = await MainActor.run {
+            (NetEaseStore.shared.cookies["MUSIC_U"] ?? "",
+             NetEaseStore.shared.cookies["__csrf"] ?? "")
+        }
+        // header 与开源实现一致,机型写死 iPhone 16 Pro
+        var header: [String: Any] = [
+            "osver": "undefined", "deviceId": "undefined",
+            "appver": "8.0.0", "versioncode": "140",
+            "mobilename": "iPhone 16 Pro", "buildver": "1623435496",
+            "resolution": "1920x1080", "__csrf": csrf, "os": "ios",
+            "channel": "undefined",
+            "requestId": "\(Int(Date().timeIntervalSince1970 * 1000))_"
+                + String(format: "%04d", Int.random(in: 0...1000))
+        ]
+        if !musicU.isEmpty { header["MUSIC_U"] = musicU }
+        var payload = body
+        payload["header"] = header
+        guard let jsonData = try? JSONSerialization.data(
+                withJSONObject: payload),
+              let json = String(data: jsonData, encoding: .utf8)
+        else { return nil }
+        let digest = QobuzAPI.md5Hex(
+            "nobody\(apiPath)use\(json)md5forencrypt")
+        let plain = "\(apiPath)-36cd479b6b5-\(json)-36cd479b6b5-\(digest)"
+        guard let cipher = aesECB(Data(plain.utf8), encrypt: true)
+        else { return nil }
+        let hex = cipher.map { String(format: "%02X", $0) }.joined()
+        let eapiPath = apiPath.replacingOccurrences(
+            of: "/api/", with: "/eapi/")
+        guard let url = URL(
+            string: "https://interface3.music.163.com\(eapiPath)")
+        else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/x-www-form-urlencoded",
+                         forHTTPHeaderField: "Content-Type")
+        request.setValue("https://music.163.com",
+                         forHTTPHeaderField: "Referer")
+        request.setValue(QQDevice.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        // Cookie 头同样带全集(含 MUSIC_U),与 body header 双保险
+        if let cookie = await NetEaseStore.shared.cookieHeader {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        request.httpBody = "params=\(hex)".data(using: .utf8)
+        guard let (data, response) = try? await URLSession.shared
+                .data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        // eapi 响应可能是明文 JSON,也可能是同密钥 AES-ECB 密文
+        if let dict = try? JSONSerialization.jsonObject(with: data)
+            as? [String: Any] {
+            if Int(num(dict["code"])) == 301 {
+                NetEaseStore.shared.markNeedsRelogin()
+            }
+            return dict
+        }
+        guard let decrypted = aesECB(data, encrypt: false),
+              let dict = try? JSONSerialization.jsonObject(with: decrypted)
+                as? [String: Any] else { return nil }
+        if Int(num(dict["code"])) == 301 {
+            NetEaseStore.shared.markNeedsRelogin()
+        }
+        return dict
+    }
+
+    /// AES-128-ECB + PKCS7,eapi 固定密钥
+    private static func aesECB(_ data: Data, encrypt: Bool) -> Data? {
+        let key = Array("e82ckenh8dichen8".utf8)
+        var out = [UInt8](repeating: 0,
+                           count: data.count + kCCBlockSizeAES128)
+        var outLength = 0
+        let status = data.withUnsafeBytes { input in
+            CCCrypt(CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding),
+                    key, key.count, nil,
+                    input.baseAddress, data.count,
+                    &out, out.count, &outLength)
+        }
+        guard status == kCCSuccess else { return nil }
+        return Data(out.prefix(outLength))
     }
 
     private static func encoded(_ s: String) -> String {
@@ -432,20 +529,31 @@ enum MultiSourceService {
 
     private static func neteaseStreamURL(id: String) async throws -> (URL, String, String) {
         let loggedIn = await NetEaseStore.shared.isLoggedIn
-        // 登录会员后先按档位要最高音质:hires -> lossless -> exhigh,
-        // 能拿到哪档算哪档,标签按实际返回如实显示
+        var sawTrial = false
+        // 1) eapi 加密接口(会员完整版走这条):hires -> lossless -> exhigh
+        for level in ["hires", "lossless", "exhigh"] {
+            guard let dict = await neteaseEAPI(
+                    "/api/song/enhance/player/url/v1",
+                    body: ["ids": "[\(id)]", "level": level,
+                           "encodeType": "flac"]),
+                  let data = dict["data"] as? [[String: Any]],
+                  let first = data.first else { continue }
+            if neteaseIsTrial(first) { sawTrial = true; continue }
+            if let result = neteasePlayable(first) { return result }
+        }
+        // 2) 明文 v1 兜底(免费歌够用;会员歌可能只给试听,试听不播)
         if loggedIn {
-            for level in ["hires", "lossless", "exhigh"] {
+            for level in ["lossless", "exhigh"] {
                 let url = "https://music.163.com/api/song/enhance/player/url/v1"
                     + "?ids=%5B\(id)%5D&level=\(level)&encodeType=flac"
                 guard let dict = await neteaseGetJSON(url),
                       let data = dict["data"] as? [[String: Any]],
                       let first = data.first else { continue }
+                if neteaseIsTrial(first) { sawTrial = true; continue }
                 if let result = neteasePlayable(first) { return result }
             }
         }
-        // 旧接口按码率要:登录后先试无损码率,再降 320k/128k;
-        // 未登录保持原样 320k/128k。VIP 歌 url 为空或只有试听片段
+        // 3) 旧接口按码率要:登录后先试无损码率,再降 320k/128k
         let bitrates = loggedIn ? [999000, 320000, 128000] : [320000, 128000]
         for br in bitrates {
             let url = "https://music.163.com/api/song/enhance/player/url"
@@ -453,13 +561,19 @@ enum MultiSourceService {
             guard let dict = await neteaseGetJSON(url),
                   let data = dict["data"] as? [[String: Any]],
                   let first = data.first else { continue }
+            if neteaseIsTrial(first) { sawTrial = true; continue }
             if let result = neteasePlayable(first) { return result }
+        }
+        // 只拿到试听版:明确报错走换源,绝不默默播一半
+        if sawTrial {
+            throw MultiSourceError.unplayable(
+                "网易云只给了试听版,可能登录过期或无版权")
         }
         if loggedIn {
             throw MultiSourceError.unplayable(
                 "网易云 VIP/无版权(或登录已过期,请到设置重新扫码)")
         }
-        // 兜底:outer/url 直链(多为 128k,VIP 歌会 404,流播失败会换音源)
+        // 兜底:outer/url 直链(免费歌完整版;上面已确认不是试听才走)
         if let stream = URL(string:
             "https://music.163.com/song/media/outer/url?id=\(id).mp3") {
             return (stream, "网易云 · 128kbps", "mp3")
@@ -467,12 +581,24 @@ enum MultiSourceService {
         throw MultiSourceError.unplayable("网易云 VIP/无版权")
     }
 
+    /// 是否试听片段:freeTrialInfo 非空,或试听特权可消费
+    private static func neteaseIsTrial(_ first: [String: Any]) -> Bool {
+        if let info = first["freeTrialInfo"], !(info is NSNull) {
+            return true
+        }
+        for key in ["freeTrialPrivilege", "freeTimeTrialPrivilege"] {
+            if let privilege = first[key] as? [String: Any],
+               (privilege["resConsumable"] as? NSNumber)?.boolValue == true {
+                return true
+            }
+        }
+        return false
+    }
+
     /// 播放地址条目 -> (地址, 音质文字, 扩展名);试听/无地址返回 nil
     private static func neteasePlayable(
         _ first: [String: Any]) -> (URL, String, String)? {
-        if first["freeTrialInfo"] != nil, !(first["freeTrialInfo"] is NSNull) {
-            return nil
-        }
+        if neteaseIsTrial(first) { return nil }
         guard let urlString = first["url"] as? String, !urlString.isEmpty,
               let stream = URL(string: urlString) else { return nil }
         let type = (first["type"] as? String)?.lowercased() ?? "mp3"
