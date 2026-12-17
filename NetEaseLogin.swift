@@ -143,6 +143,45 @@ final class NetEaseStore: ObservableObject {
             if self.isLoggedIn { self.needsRelogin = true }
         }
     }
+
+    /// 实际调 account 接口校验 MUSIC_U 是否还有效(设置页打开时调)。
+    /// 校验通过顺手刷新昵称/userId;失效标 needsRelogin;
+    /// 网络失败不误判,保持原状态。
+    func validateLogin() async {
+        guard isLoggedIn, let cookie = cookieHeader,
+              let url = URL(string:
+                "https://music.163.com/api/nuser/account/get")
+        else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        request.setValue(QQDevice.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        request.setValue("https://music.163.com",
+                         forHTTPHeaderField: "Referer")
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let dict = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else { return }
+        let code = (dict["code"] as? NSNumber)?.intValue ?? 0
+        if let profile = dict["profile"] as? [String: Any],
+           let nick = profile["nickname"] as? String, !nick.isEmpty {
+            nickname = nick
+            NetEaseKeychain.save(nick, for: "nickname")
+            if let id = profile["userId"] as? NSNumber {
+                userId = id.stringValue
+                NetEaseKeychain.save(userId, for: "userId")
+            }
+            needsRelogin = false
+        } else if code == 301 || dict["profile"] is NSNull {
+            needsRelogin = true
+        }
+    }
 }
 
 // MARK: - 扫码登录服务
