@@ -109,7 +109,7 @@ enum TrackSource: String, CaseIterable {
 /// 播放页格式信息:格式/采样率/位深/比特率/文件大小,
 /// 能拿到多少显示多少(本地探文件、云端取流信息、缓存完
 /// 再探本地文件修正)。fileSizeEstimated=true 时大小是估算。
-struct AudioFormatInfo: Hashable {
+struct AudioFormatInfo: Hashable, Codable {
     var format: String? = nil        // FLAC / MP3 / M4A…
     var sampleRateHz: Int? = nil
     var bitDepth: Int? = nil
