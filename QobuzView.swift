@@ -381,7 +381,7 @@ struct QobuzView: View {
             Section("歌手") {
                 ForEach(qobuz.searchArtistResults) { a in
                     NavigationLink {
-                        QArtistDetailView(artistId: a.id, name: a.name ?? a.id)
+                        ArtistPageView(name: a.name ?? a.id, qobuzArtistId: a.id)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(qHans(a.name ?? a.id))
