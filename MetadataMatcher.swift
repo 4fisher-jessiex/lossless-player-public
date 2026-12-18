@@ -91,15 +91,12 @@ enum MetadataMatcher {
         if needLyrics {
             result.lyricsSearched = true
             // 歌词顺序:LRCLIB → 网易云 → QQ 音乐;每家都清洗+校验后再算成功
-            var lyrics = cleanedLyrics(await fetchLyrics(
-                artist: artist, title: title, duration: track.duration))
+            var lyrics = await lrclibLyrics(track: track)
             if lyrics == nil {
-                lyrics = cleanedLyrics(await fetchNeteaseLyrics(
-                    artist: artist, title: title, duration: track.duration))
+                lyrics = await neteaseLyrics(track: track)
             }
             if lyrics == nil {
-                lyrics = cleanedLyrics(await fetchQQLyrics(
-                    artist: artist, title: title, duration: track.duration))
+                lyrics = await qqLyrics(track: track)
             }
             if let lyrics, !lyrics.isEmpty {
                 try? lyrics.write(to: lrcURL(for: track.url),
@@ -108,6 +105,34 @@ enum MetadataMatcher {
             }
         }
         return result
+    }
+
+    // MARK: - 播放时歌词补全入口(LyricsResolver 逐家试,同步优先)
+
+    static func lrclibLyrics(track: Track) async -> String? {
+        let artist = track.artist == "未知歌手" ? "" : track.artist
+        return cleanedLyrics(await fetchLyrics(
+            artist: artist, title: track.displayTitle,
+            duration: track.duration))
+    }
+
+    static func neteaseLyrics(track: Track) async -> String? {
+        let artist = track.artist == "未知歌手" ? "" : track.artist
+        return cleanedLyrics(await fetchNeteaseLyrics(
+            artist: artist, title: track.displayTitle,
+            duration: track.duration))
+    }
+
+    static func qqLyrics(track: Track) async -> String? {
+        let artist = track.artist == "未知歌手" ? "" : track.artist
+        return cleanedLyrics(await fetchQQLyrics(
+            artist: artist, title: track.displayTitle,
+            duration: track.duration))
+    }
+
+    /// 清洗任意来源歌词(去信息行/校验行数),播放补全共用
+    static func cleaned(_ raw: String?) -> String? {
+        cleanedLyrics(raw)
     }
 
     // MARK: - 封面命中处理
