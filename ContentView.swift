@@ -100,6 +100,7 @@ struct ContentView: View {
         .sheet(isPresented: $showNowPlaying) {
             NowPlayingView()
                 .environmentObject(player)
+                .environmentObject(qobuz)
         }
         .alert("播不了", isPresented: Binding(
             get: { player.errorMessage != nil },
@@ -199,6 +200,7 @@ struct SongListView: View {
     @State private var expandedSections: Set<String> = []
     @State private var discoverRefreshToken = 0
     @StateObject private var discover = DiscoverModel()
+    @ObservedObject private var userLibrary = UserLibraryStore.shared
     /// 音源优先级(设置页改,这里决定搜索分区顺序,改完立即生效)
     @AppStorage(SourcePriority.defaultsKey)
     private var sourcePriorityRaw = SourcePriority.subsonicFirst.rawValue
@@ -411,6 +413,7 @@ struct SongListView: View {
 
     @ViewBuilder
     private var discoverRows: some View {
+        userLibraryEntryRow
         if subsonic.isConfigured {
             subsonicEntryRow
         }
@@ -580,6 +583,69 @@ struct SongListView: View {
                 .listRowSeparatorTint(Theme.separator)
             }
         }
+    }
+
+    /// 收藏 / 自建歌单入口(首页顶部两张卡)
+    private var userLibraryEntryRow: some View {
+        HStack(spacing: 12) {
+            NavigationLink {
+                FavoritesView()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "heart.fill")
+                        .font(.title3)
+                        .foregroundStyle(Theme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("我的收藏")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color(.label))
+                        Text("\(userLibrary.favorites.count) 首")
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color(.secondaryLabel))
+                }
+                .padding(14)
+                .background(Theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                UserPlaylistsView()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "music.note.list")
+                        .font(.title3)
+                        .foregroundStyle(Theme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("我的歌单")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color(.label))
+                        Text("\(userLibrary.playlists.count) 张")
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color(.secondaryLabel))
+                }
+                .padding(14)
+                .background(Theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.top, 14)
+        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 
     /// 私人服务器入口(配置过才出现):进曲库浏览专辑/歌手
@@ -1109,7 +1175,7 @@ struct SettingsView: View {
             } header: {
                 Text("边听模式")
             } footer: {
-                Text("点播在线歌曲(私人服务器/Qobuz/Tidal/Deezer)时怎么存。四家音源都缓存到约 5% 就开播(Deezer 边下边解密);纯流模式 Deezer/Tidal DASH 下到临时目录边播。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
+                Text("默认边听边缓存。点播在线歌曲(私人服务器/Qobuz/Tidal/Deezer)时怎么存。四家音源都缓存到约 5% 就开播(Deezer 边下边解密),不用等整首下完;下一首预缓存等当前歌起播且缓存不忙时才开始,不抢当前。纯流模式 Deezer/Tidal DASH 下到临时目录边播。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
             }
 
             Section {
@@ -1403,6 +1469,7 @@ struct TrackRow: View {
             if isCurrent {
                 EqualizerBars(isPlaying: isPlaying)
             }
+            TrackActionsView(track: track)
             if track.isCloud {
                 Text(track.effectiveSource.label)
                     .font(.caption2.bold())
