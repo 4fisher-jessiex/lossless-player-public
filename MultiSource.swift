@@ -79,6 +79,32 @@ enum MultiSourceError: Error {
     case network
 }
 
+/// 取流结果类型:直链音频文件,或 HLS 播放列表(Tidal EMU)。
+/// 流播两者都给 AVPlayer(HLS 原生支持);下载区别大——
+/// 直链单文件下,HLS 要解析 m3u8 拼 init+分段,绝不能把
+/// m3u8 本身当音频存(实机 759B 播放列表校验失败)。
+enum StreamKind {
+    case direct
+    case hls
+}
+
+struct StreamInfo {
+    let url: URL
+    /// 实际音质文字,如 "Tidal · FLAC"
+    let quality: String
+    /// 落盘扩展名(HLS 拼接为 m4a)
+    let ext: String
+    let kind: StreamKind
+}
+
+struct DownloadPlan {
+    let url: URL
+    let ext: String
+    /// Deezer 加密文件需解密
+    let needsDecrypt: Bool
+    let kind: StreamKind
+}
+
 enum MultiSourceService {
     static let browserUA =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -161,14 +187,18 @@ enum MultiSourceService {
 
     // MARK: 播放地址(流播和下载共用;拿不到抛 unplayable)
 
-    /// 返回 (播放地址, 实际音质文字, 文件扩展名)。
+    /// 取流结果区分直链/HLS(见 StreamInfo)。
     /// Deezer 文件是加密的,没有可直接流播的地址:抛错让
     /// 播放引擎等下载解密完播本地(纯流模式下到临时目录)。
-    static func streamURL(for track: Track) async throws -> (URL, String, String) {
+    static func streamInfo(for track: Track) async throws -> StreamInfo {
         AppLog.log("取流", "\(track.effectiveSource.label)「\(track.title)」")
         switch track.effectiveSource {
-        case .subsonic: return try await SubsonicService.streamURL(for: track)
-        case .tidal: return try await TidalService.streamURL(for: track)
+        case .subsonic:
+            let (url, quality, ext) =
+                try await SubsonicService.streamURL(for: track)
+            return StreamInfo(url: url, quality: quality, ext: ext,
+                              kind: .direct)
+        case .tidal: return try await TidalService.streamInfo(for: track)
         case .deezer:
             AppLog.log("取流", "Deezer 无直链,等下载解密")
             throw MultiSourceError.unplayable("Deezer 需下载解密后播放")
@@ -177,18 +207,18 @@ enum MultiSourceService {
         }
     }
 
-    /// 下载计划:(下载地址, 扩展名, 是否 Deezer 加密文件需解密)
-    static func downloadPlan(for track: Track) async throws
-        -> (URL, String, Bool) {
+    static func downloadPlan(for track: Track) async throws -> DownloadPlan {
         switch track.effectiveSource {
         case .deezer:
             let info = try await DeezerService.downloadInfo(for: track)
             AppLog.log("下载", "Deezer 计划 ext=\(info.ext) 需解密 \(AppLog.url(info.url))")
-            return (info.url, info.ext, true)
+            return DownloadPlan(url: info.url, ext: info.ext,
+                                needsDecrypt: true, kind: .direct)
         case .subsonic, .tidal:
-            let (url, quality, ext) = try await streamURL(for: track)
-            AppLog.log("下载", "\(track.effectiveSource.label) 计划 \(quality) ext=\(ext) \(AppLog.url(url))")
-            return (url, ext, false)
+            let info = try await streamInfo(for: track)
+            AppLog.log("下载", "\(track.effectiveSource.label) 计划 \(info.quality) kind=\(info.kind == .hls ? "HLS拼分段" : "直链") ext=\(info.ext) \(AppLog.url(info.url))")
+            return DownloadPlan(url: info.url, ext: info.ext,
+                                needsDecrypt: false, kind: info.kind)
         case .local, .qobuz:
             throw MultiSourceError.unplayable("不是多音源曲目")
         }
@@ -435,8 +465,10 @@ final class MultiSourceStore: ObservableObject {
     }
 
     private func download(_ job: Job) async throws -> URL {
-        let (streamURL, ext, needsDecrypt) =
-            try await MultiSourceService.downloadPlan(for: job.track)
+        let plan = try await MultiSourceService.downloadPlan(for: job.track)
+        let streamURL = plan.url
+        let ext = plan.ext
+        let needsDecrypt = plan.needsDecrypt
         let folder = job.tempOnly
             ? FileManager.default.temporaryDirectory
             : (job.cacheOnly ? cacheURL : musicURL)
@@ -450,9 +482,18 @@ final class MultiSourceStore: ObservableObject {
             try? FileManager.default.removeItem(at: dest)
         }
         if !FileManager.default.fileExists(atPath: dest.path) {
-            try await downloadFile(from: streamURL, to: dest, key: job.track.id,
-                                   estimatedBytes: Self.estimatedBytes(
-                                       ext: ext, duration: job.track.duration))
+            if plan.kind == .hls {
+                // HLS(Tidal EMU):解析 m3u8,init+分段拼成 .m4a,
+                // 不能把播放列表本身当音频下
+                try await downloadHLS(from: streamURL, to: dest,
+                                      key: job.track.id,
+                                      estimatedBytes: Self.estimatedBytes(
+                                          ext: ext, duration: job.track.duration))
+            } else {
+                try await downloadFile(from: streamURL, to: dest, key: job.track.id,
+                                       estimatedBytes: Self.estimatedBytes(
+                                           ext: ext, duration: job.track.duration))
+            }
             if needsDecrypt {
                 // Deezer 条纹加密:解密后才是能播的音频文件。
                 // 纯 Swift 解密几十 MB 不能在主线程跑(界面会冻住、
@@ -628,6 +669,232 @@ final class MultiSourceStore: ObservableObject {
                 }
             }
         }
+    }
+
+    // MARK: HLS 下载(Tidal EMU):解析 m3u8 拼 init+分段成 .m4a
+    //
+    // master playlist 选 BANDWIDTH 最高的一路(无 variant 时
+    // 退到 #EXT-X-MEDIA 的 AUDIO URI);media playlist 取
+    // #EXT-X-MAP init 段 + 各分段,相对地址按播放列表地址
+    // 解析,支持 #EXT-X-BYTERANGE。加密 HLS(AES-128/
+    // SAMPLE-AES)拼不了,直接报错走换源。每段 30 秒停滞
+    // 超时、失败重试一次;进度按已下字节/估算(封顶 99%)。
+
+    private struct HLSSegment {
+        let url: URL
+        var byteRange: (offset: Int64, length: Int64)?
+    }
+
+    private func downloadHLS(from playlistURL: URL, to dest: URL,
+                             key: String, estimatedBytes: Int64) async throws {
+        AppLog.log("下载", "HLS 解析播放列表 \(AppLog.url(playlistURL)) -> \(dest.lastPathComponent)")
+        let segments = try await resolveHLSSegments(playlistURL, depth: 0)
+        guard !segments.isEmpty else {
+            AppLog.error("下载", "HLS 播放列表里没有分段")
+            throw MultiSourceError.unplayable("HLS 播放列表没有分段")
+        }
+        AppLog.log("下载", "HLS 共 \(segments.count) 段(含 init),开始拼接")
+        let part = dest.appendingPathExtension("part")
+        try? FileManager.default.removeItem(at: part)
+        guard FileManager.default.createFile(atPath: part.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: part) else {
+            throw MultiSourceError.unplayable("HLS 临时文件创建失败")
+        }
+        var written: Int64 = 0
+        var lastMilestone = 0
+        do {
+            for (index, segment) in segments.enumerated() {
+                let data = try await fetchHLSSegment(segment, index: index,
+                                                     total: segments.count)
+                try handle.write(contentsOf: data)
+                written += Int64(data.count)
+                // 进度:估算总大小封顶 99%;没估算就按段数
+                let fraction = estimatedBytes > 0
+                    ? min(0.99, Double(written) / Double(estimatedBytes))
+                    : min(0.99, Double(index + 1) / Double(segments.count))
+                fractions[key] = max(fractions[key] ?? 0, fraction)
+                let pct = Int(fraction * 100)
+                for mark in [25, 50, 75, 90]
+                where pct >= mark && mark > lastMilestone {
+                    lastMilestone = mark
+                    AppLog.log("下载", "HLS \(dest.lastPathComponent) 进度 \(mark)%(\(written)B,第 \(index + 1)/\(segments.count) 段)")
+                }
+            }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: part)
+            throw error
+        }
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: part, to: dest)
+        AppLog.log("下载", "HLS 拼接完成 \(dest.lastPathComponent)(\(written)B)")
+    }
+
+    /// 递归解析:master -> 最高码率 variant;media -> 分段列表
+    private func resolveHLSSegments(_ url: URL, depth: Int) async throws
+        -> [HLSSegment] {
+        guard depth <= 3 else {
+            throw MultiSourceError.unplayable("HLS 播放列表嵌套太深")
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue(MultiSourceService.browserUA,
+                         forHTTPHeaderField: "User-Agent")
+        let data: Data
+        do {
+            let (body, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            AppLog.log("下载", "HLS GET \(AppLog.url(url)) -> HTTP \(status)(\(body.count)B)")
+            guard status == 200 else {
+                throw MultiSourceError.unplayable(
+                    "HLS 播放列表 HTTP \(status)")
+            }
+            data = body
+        } catch let error as MultiSourceError {
+            throw error
+        } catch {
+            AppLog.error("下载", "HLS 播放列表拉取失败:\(error.localizedDescription)")
+            throw MultiSourceError.unplayable(
+                "HLS 播放列表拉取失败:\(error.localizedDescription)")
+        }
+        guard let text = String(data: data, encoding: .utf8),
+              text.contains("#EXTM3U") else {
+            AppLog.error("下载", "HLS 返回不是播放列表(\(data.count)B)")
+            throw MultiSourceError.unplayable("HLS 返回不是播放列表")
+        }
+        let lines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+
+        // master:收集 variant(BANDWIDTH + 下一行 URI)
+        var variants: [(bandwidth: Int, url: URL)] = []
+        var audioRendition: URL?
+        var pendingBandwidth: Int?
+        for line in lines {
+            if line.hasPrefix("#EXT-X-STREAM-INF") {
+                pendingBandwidth = Self.hlsAttribute(line, "BANDWIDTH")
+                    .flatMap { Int($0) } ?? 0
+            } else if line.hasPrefix("#EXT-X-MEDIA"),
+                      line.contains("TYPE=AUDIO"),
+                      audioRendition == nil,
+                      let uri = Self.hlsAttribute(line, "URI"),
+                      let resolved = URL(string: uri, relativeTo: url)?.absoluteURL {
+                audioRendition = resolved
+            } else if !line.isEmpty, !line.hasPrefix("#") {
+                if let bandwidth = pendingBandwidth,
+                   let resolved = URL(string: line, relativeTo: url)?.absoluteURL {
+                    variants.append((bandwidth, resolved))
+                }
+                pendingBandwidth = nil
+            }
+        }
+        if let best = variants.max(by: { $0.bandwidth < $1.bandwidth }) {
+            AppLog.log("下载", "HLS master 共 \(variants.count) 路,选最高码率 \(best.bandwidth) \(AppLog.url(best.url))")
+            return try await resolveHLSSegments(best.url, depth: depth + 1)
+        }
+        if let audioRendition {
+            AppLog.log("下载", "HLS master 无 variant,用 AUDIO rendition \(AppLog.url(audioRendition))")
+            return try await resolveHLSSegments(audioRendition, depth: depth + 1)
+        }
+
+        // media:init 段 + 分段(+ BYTERANGE)
+        var segments: [HLSSegment] = []
+        var pendingRange: (offset: Int64, length: Int64)?
+        var lastRangeEnd: Int64 = 0
+        for line in lines {
+            if line.hasPrefix("#EXT-X-KEY") {
+                let method = Self.hlsAttribute(line, "METHOD") ?? ""
+                if method.uppercased() != "NONE" {
+                    AppLog.error("下载", "HLS 加密(\(method)),拼不了")
+                    throw MultiSourceError.unplayable(
+                        "HLS 加密(\(method)),无法拼接下载")
+                }
+            } else if line.hasPrefix("#EXT-X-MAP"),
+                      let uri = Self.hlsAttribute(line, "URI"),
+                      let resolved = URL(string: uri, relativeTo: url)?.absoluteURL {
+                var range: (offset: Int64, length: Int64)?
+                if let spec = Self.hlsAttribute(line, "BYTERANGE") {
+                    range = Self.parseByteRange(spec, lastEnd: 0)
+                }
+                segments.append(HLSSegment(url: resolved, byteRange: range))
+                AppLog.log("下载", "HLS init 段 \(AppLog.url(resolved))")
+            } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
+                let spec = String(line.dropFirst("#EXT-X-BYTERANGE:".count))
+                pendingRange = Self.parseByteRange(spec, lastEnd: lastRangeEnd)
+            } else if !line.isEmpty, !line.hasPrefix("#"),
+                      let resolved = URL(string: line, relativeTo: url)?.absoluteURL {
+                segments.append(HLSSegment(url: resolved,
+                                           byteRange: pendingRange))
+                if let pendingRange {
+                    lastRangeEnd = pendingRange.offset + pendingRange.length
+                }
+                pendingRange = nil
+            }
+        }
+        AppLog.log("下载", "HLS media 解析出 \(segments.count) 段")
+        return segments
+    }
+
+    /// 属性解析:KEY=value 或 KEY="value"(逗号分隔,引号内可含逗号)
+    private static func hlsAttribute(_ line: String, _ name: String) -> String? {
+        guard let range = line.range(of: name + "=") else { return nil }
+        let rest = line[range.upperBound...]
+        if rest.hasPrefix("\"") {
+            let inner = rest.dropFirst()
+            guard let end = inner.firstIndex(of: "\"") else { return nil }
+            return String(inner[..<end])
+        }
+        return String(rest.prefix(while: { $0 != "," }))
+    }
+
+    /// BYTERANGE 形如 "length@offset" 或只有 length(接上一段)
+    private static func parseByteRange(_ spec: String, lastEnd: Int64)
+        -> (offset: Int64, length: Int64)? {
+        let parts = spec.split(separator: "@")
+        guard let length = parts.first.flatMap({ Int64($0) }) else { return nil }
+        let offset = parts.count > 1 ? (Int64(parts[1]) ?? lastEnd) : lastEnd
+        return (offset, length)
+    }
+
+    private func fetchHLSSegment(_ segment: HLSSegment, index: Int,
+                                 total: Int) async throws -> Data {
+        var lastError: Error?
+        for attempt in 1...2 {
+            do {
+                var request = URLRequest(url: segment.url)
+                request.timeoutInterval = 30
+                request.setValue(MultiSourceService.browserUA,
+                                 forHTTPHeaderField: "User-Agent")
+                if let range = segment.byteRange {
+                    request.setValue(
+                        "bytes=\(range.offset)-\(range.offset + range.length - 1)",
+                        forHTTPHeaderField: "Range")
+                }
+                let config = URLSessionConfiguration.default
+                config.timeoutIntervalForRequest = 30
+                config.timeoutIntervalForResource = 900
+                let session = URLSession(configuration: config)
+                let (location, response) =
+                    try await session.download(for: request)
+                session.finishTasksAndInvalidate()
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard status == 200 || status == 206 else {
+                    AppLog.warn("下载", "HLS 第 \(index + 1)/\(total) 段 HTTP \(status)(尝试 \(attempt))")
+                    throw MultiSourceError.unplayable(
+                        "HLS 分段 HTTP \(status)")
+                }
+                let data = try Data(contentsOf: location)
+                if index == 0 || (index + 1) % 20 == 0 || index + 1 == total {
+                    AppLog.log("下载", "HLS 第 \(index + 1)/\(total) 段 \(data.count)B \(AppLog.url(segment.url))")
+                }
+                return data
+            } catch {
+                lastError = error
+                AppLog.warn("下载", "HLS 第 \(index + 1)/\(total) 段失败(尝试 \(attempt)):\(error.localizedDescription)")
+            }
+        }
+        throw lastError
+            ?? MultiSourceError.unplayable("HLS 分段下载失败")
     }
 }
 
