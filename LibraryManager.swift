@@ -1,7 +1,11 @@
 import Foundation
 import AVFoundation
+import Darwin
 
-/// 音乐库:扫描沙盒 Documents(含「文件」App 拷进来的),解析标签
+/// 音乐库:自动读取沙盒 Documents(含 Music 子目录、
+/// 「文件」App 拷进来的),不用手动导入——启动自动扫,
+/// 目录变化(拷入/删除/下载落盘)自动刷新,回前台也重扫。
+/// 手动导入按钮保留作兜底。
 @MainActor
 final class LibraryManager: ObservableObject {
     @Published var tracks: [Track] = []
@@ -24,45 +28,138 @@ final class LibraryManager: ObservableObject {
         return url
     }
 
+    // 自动监听:Documents 及各子目录的文件变化
+    private var watchSources: [DispatchSourceFileSystemObject] = []
+    private var watchDebounce: Task<Void, Never>?
+    /// 上次扫描的音频文件指纹(路径+大小+修改时间),
+    /// 没变就跳过全量重扫,免得补封面/歌词写文件
+    /// 触发监听后自己扫自己、来回打转
+    private var lastFingerprint: String?
+    private var rescanPending = false
+
     init() {
         Task { await rescan() }
     }
 
-    /// 重新扫描 Documents 下所有音频文件
+    /// 重新扫描 Documents 下所有音频文件(自动监听/回前台/
+    /// 下载完成/下拉刷新都会走到这)。指纹没变直接跳过;
+    /// 正在扫时又来请求,记一笔扫完再补扫一次,不丢变化。
     func rescan() async {
+        if isScanning {
+            rescanPending = true
+            return
+        }
         isScanning = true
         let root = documentsURL
         _ = musicURL // 确保 Music 文件夹存在,方便从「文件」App 往里拷
-        let found = await Task.detached(priority: .userInitiated) { () -> [Track] in
+        let scan = await Task.detached(priority: .userInitiated) {
+            () -> (urls: [URL], dirs: [URL],
+                   fingerprint: String) in
             var urls: [URL] = []
+            var dirs: [URL] = [root]
+            var fingerprintParts: [String] = []
             if let enumerator = FileManager.default.enumerator(
-                at: root, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                at: root,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey, .isDirectoryKey,
+                    .fileSizeKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles]
             ) {
                 for case let url as URL in enumerator {
-                    // Cache 是边听边缓存的文件夹,不进音乐库列表
-                    if url.lastPathComponent == "Cache",
-                       (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                        enumerator.skipDescendants()
+                    let values = try? url.resourceValues(forKeys: [
+                        .isDirectoryKey, .fileSizeKey,
+                        .contentModificationDateKey])
+                    if values?.isDirectory == true {
+                        // Cache(边听边缓存)/Covers(补全封面)
+                        // 不进音乐库,也不监听
+                        if url.lastPathComponent == "Cache"
+                            || url.lastPathComponent == "Covers" {
+                            enumerator.skipDescendants()
+                            continue
+                        }
+                        dirs.append(url)
                         continue
                     }
-                    if LibraryManager.audioExtensions.contains(url.pathExtension.lowercased()) {
+                    if LibraryManager.audioExtensions.contains(
+                        url.pathExtension.lowercased()) {
                         urls.append(url)
+                        let size = values?.fileSize ?? 0
+                        let mtime = values?
+                            .contentModificationDate?
+                            .timeIntervalSince1970 ?? 0
+                        fingerprintParts.append(
+                            "\(url.path)|\(size)|\(mtime)")
                     }
                 }
             }
+            let fingerprint = fingerprintParts.sorted()
+                .joined(separator: "\n")
+            return (urls, dirs, fingerprint)
+        }.value
+        // 目录监听每次扫完重建:新拷进来的子文件夹也要盯上
+        restartWatching(dirs: scan.dirs)
+        if scan.fingerprint == lastFingerprint,
+           lastFingerprint != nil {
+            isScanning = false
+            await finishRescanIfPending()
+            return
+        }
+        let isFirstScan = lastFingerprint == nil
+        lastFingerprint = scan.fingerprint
+        let scannedURLs = scan.urls
+        let found = await Task.detached(priority: .userInitiated) { () -> [Track] in
             let states = MetadataMatcher.loadStates()
-            return urls.map {
+            return scannedURLs.map {
                 LibraryManager.loadTrack(
                     url: $0,
                     cachedAlbum: states[$0.lastPathComponent]?.album)
             }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }.value
+        let oldCount = tracks.count
         tracks = found
         isScanning = false
+        AppLog.log("曲库", "自动扫描完成 \(found.count) 首\(isFirstScan ? "(启动)" : ",原 \(oldCount) 首")")
         // 扫描后自动联网补缺封面/歌词(已查过无结果的不会重试)
         Task { await matchMissing(force: false) }
+        await finishRescanIfPending()
+    }
+
+    private func finishRescanIfPending() async {
+        guard rescanPending else { return }
+        rescanPending = false
+        await rescan()
+    }
+
+    /// 盯住 Documents 和每个子目录:拷入/删除/改名/
+    /// 下载落盘(.part 改名成音频)都会触发,防抖 1.2 秒
+    /// 后自动重扫,连拷多首只扫一次。
+    private func restartWatching(dirs: [URL]) {
+        for source in watchSources { source.cancel() }
+        watchSources = []
+        for dir in dirs {
+            let fd = open(dir.path, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .delete, .rename, .extend],
+                queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.scheduleAutoRescan()
+            }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            watchSources.append(source)
+        }
+    }
+
+    private func scheduleAutoRescan() {
+        watchDebounce?.cancel()
+        watchDebounce = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.rescan()
+        }
     }
 
     /// 联网补全缺封面/专辑/歌词的歌。force=true 时无视「查过无结果」记录重试。
