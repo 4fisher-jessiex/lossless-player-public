@@ -24,7 +24,7 @@ private struct NowPlayingContent: View {
     var body: some View {
         ZStack {
             background
-            VStack(spacing: 18) {
+            VStack(spacing: 14) {
                 // 顶栏:收起 + 队列计数
                 HStack {
                     Button { dismiss() } label: {
@@ -67,19 +67,21 @@ private struct NowPlayingContent: View {
                             .font(.subheadline)
                             .foregroundStyle(Color(.secondaryLabel))
                             .lineLimit(1)
-                        HStack(spacing: 8) {
-                            Text(track.qualityText)
-                                .font(.caption2.bold())
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Theme.accent.opacity(0.15))
-                                .clipShape(Capsule())
-                            Text(track.displayAlbum)
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                                .lineLimit(1)
+                        Text(track.displayAlbum)
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                            .lineLimit(1)
+                        // 格式信息小标签排:音源 + 格式/位深采样率/
+                        // 比特率/大小,能拿到多少显示多少
+                        // 放得下居中一排,放不下横向滚动,不挤压
+                        ViewThatFits(in: .horizontal) {
+                            formatTagRow(track)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                formatTagRow(track)
+                                    .padding(.horizontal, 2)
+                            }
                         }
+                        .frame(height: 22)
                     }
                     .frame(maxWidth: .infinity)
 
@@ -181,6 +183,75 @@ private struct NowPlayingContent: View {
             QueueView().environmentObject(player)
                 .presentationDetents([.medium, .large])
         }
+    }
+
+    private func formatTagRow(_ track: Track) -> some View {
+        HStack(spacing: 6) {
+            formatTag(track.effectiveSource.label, accent: true)
+            ForEach(formatTags(track), id: \.self) {
+                formatTag($0, accent: false)
+            }
+        }
+    }
+
+    /// 格式标签文字:FLAC / 24bit/192kHz / 1411kbps / 38.2MB
+    private func formatTags(_ track: Track) -> [String] {
+        guard let info = track.formatInfo else {
+            // 还没探到格式信息:退回音质文字去掉音源前缀
+            let quality = track.qualityText
+                .replacingOccurrences(
+                    of: track.effectiveSource.label + " · ", with: "")
+            return quality.isEmpty ? [] : [quality]
+        }
+        var tags: [String] = []
+        if let format = info.format, !format.isEmpty {
+            tags.append(format)
+        }
+        var depthRate: [String] = []
+        if let depth = info.bitDepth, depth > 0 {
+            depthRate.append("\(depth)bit")
+        }
+        if let rate = info.sampleRateHz, rate > 0 {
+            let khz = Double(rate) / 1000
+            depthRate.append(khz.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0fkHz", khz)
+                : String(format: "%.1fkHz", khz))
+        }
+        if !depthRate.isEmpty {
+            tags.append(depthRate.joined(separator: "/"))
+        }
+        if let kbps = info.bitrateKbps, kbps > 0 {
+            tags.append("\(kbps)kbps")
+        }
+        if let channels = info.channels, channels > 2 {
+            tags.append("\(channels)声道")
+        }
+        if let size = info.fileSizeBytes, size > 0 {
+            let mb = Double(size) / 1_048_576
+            let text = mb >= 1
+                ? String(format: "%.1fMB", mb)
+                : String(format: "%.0fKB", Double(size) / 1024)
+            tags.append((info.fileSizeEstimated ? "约" : "") + text)
+        }
+        return tags
+    }
+
+    private func formatTag(_ text: String, accent: Bool) -> some View {
+        Text(text)
+            .font(.caption2.weight(accent ? .bold : .medium))
+            .foregroundStyle(accent ? Theme.accent
+                             : Color(.secondaryLabel))
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(accent ? Theme.accent.opacity(0.14)
+                        : Color(.label).opacity(0.06))
+            .overlay(
+                Capsule().strokeBorder(
+                    accent ? Theme.accent.opacity(0.25)
+                           : Color(.label).opacity(0.08),
+                    lineWidth: 0.5))
+            .clipShape(Capsule())
     }
 
     /// 云端边下边播状态:换源中 / 缓冲中 / 缓存中 x%
