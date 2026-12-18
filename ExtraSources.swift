@@ -445,7 +445,12 @@ enum TidalService {
                 source: .tidal, sourceId: id, title: title, artist: artist,
                 album: albumTitle, coverURL: coverURL,
                 duration: TimeInterval(ExtraJSON.int(item["duration"]) ?? 0),
-                qualityLabel: quality)
+                qualityLabel: quality,
+                formatInfo: AudioFormatInfo(
+                    format: quality.contains("FLAC") ? "FLAC" : "AAC",
+                    sampleRateHz: quality.contains("Hi-Res") ? 96_000 : 44_100,
+                    bitDepth: quality.contains("FLAC") ? 24 : nil,
+                    bitrateKbps: quality.contains("FLAC") ? nil : 320))
         }
     }
 
@@ -513,7 +518,12 @@ enum TidalService {
             coverURL: coverURL(uuid: album.flatMap {
                 ExtraJSON.string($0["cover"]) }, size: 320),
             duration: TimeInterval(ExtraJSON.int(item["duration"]) ?? 0),
-            qualityLabel: quality)
+            qualityLabel: quality,
+            formatInfo: AudioFormatInfo(
+                format: quality.contains("FLAC") ? "FLAC" : "AAC",
+                sampleRateHz: quality.contains("Hi-Res") ? 96_000 : 44_100,
+                bitDepth: quality.contains("FLAC") ? 24 : nil,
+                bitrateKbps: quality.contains("FLAC") ? nil : 320))
     }
 
     /// 递归收集响应里的歌单对象(uuid/title/numberOfTracks/image),
@@ -618,6 +628,55 @@ enum TidalService {
     /// (kind=.dash,PKCE 登录实机三档都是 dash+xml MPD,
     /// AVPlayer 播不了,下载解析 MPD 拼分段、流播等缓存);
     /// 直链 FLAC-in-MP4 仍降档重试。
+    /// 从 MPD 里抠格式信息:Representation bandwidth/codecs/
+    /// audioSamplingRate,id 形如 "FLAC,44100,16" 带采样率位深
+    private static func dashFormatInfo(mpd: Data, quality: String,
+                                       duration: TimeInterval)
+        -> AudioFormatInfo {
+        var info = AudioFormatInfo(
+            format: quality == "HIGH" ? "AAC" : "FLAC",
+            sampleRateHz: quality == "HI_RES_LOSSLESS" ? 96_000 : 44_100,
+            bitDepth: quality == "HIGH" ? nil
+                : (quality == "HI_RES_LOSSLESS" ? 24 : 16),
+            bitrateKbps: quality == "HIGH" ? 320 : nil)
+        guard let text = String(data: mpd, encoding: .utf8) else {
+            return info
+        }
+        func attr(_ name: String) -> String? {
+            guard let range = text.range(of: name + "=\"") else { return nil }
+            let rest = text[range.upperBound...]
+            guard let end = rest.firstIndex(of: "\"") else { return nil }
+            return String(rest[..<end])
+        }
+        if let bandwidth = attr("bandwidth").flatMap({ Int($0) }),
+           bandwidth > 0 {
+            info.bitrateKbps = bandwidth / 1000
+            if duration > 0 {
+                info.fileSizeBytes =
+                    Int64(Double(bandwidth) * duration / 8)
+                info.fileSizeEstimated = true
+            }
+        }
+        if let rate = attr("audioSamplingRate").flatMap({ Int($0) }),
+           rate > 0 {
+            info.sampleRateHz = rate
+        }
+        if let codecs = attr("codecs")?.lowercased() {
+            if codecs.contains("flac") { info.format = "FLAC" }
+            else if codecs.contains("mp4a") { info.format = "AAC" }
+        }
+        // Representation id "FLAC,44100,16"
+        if let repId = attr("id"), repId.contains(",") {
+            let parts = repId.split(separator: ",")
+            if parts.count >= 3, let rate = Int(parts[1]),
+               let depth = Int(parts[2]) {
+                info.sampleRateHz = rate
+                info.bitDepth = depth
+            }
+        }
+        return info
+    }
+
     static func streamInfo(for track: Track) async throws -> StreamInfo {
         guard let creds = await credentials(), creds.isValid,
               let id = track.sourceId else {
@@ -668,7 +727,10 @@ enum TidalService {
                 return StreamInfo(
                     url: URL(string: "tidal-dash://track/\(id)")!,
                     quality: label, ext: "m4a", kind: .dash,
-                    manifestData: manifestData)
+                    manifestData: manifestData,
+                    formatInfo: Self.dashFormatInfo(
+                        mpd: manifestData, quality: quality,
+                        duration: track.duration))
             }
             guard mime.contains("bts") || mime.contains("emu"),
                   let manifest = ExtraJSON.dict(manifestData),
@@ -709,8 +771,19 @@ enum TidalService {
             // HLS 拼出来是 fMP4 容器,落盘 .m4a;直链 FLAC 落 .flac
             let ext = isHLS ? "m4a" : (isFLAC ? "flac" : "m4a")
             AppLog.log("Tidal", "取流成功 \(label) kind=\(isHLS ? "HLS" : "直链") ext=\(ext) \(AppLog.url(url))")
+            var formatInfo = AudioFormatInfo(
+                format: isFLAC ? "FLAC" : "AAC",
+                sampleRateHz: quality == "HI_RES_LOSSLESS" ? 96_000 : 44_100,
+                bitDepth: isFLAC ? (quality == "HI_RES_LOSSLESS" ? 24 : 16) : nil,
+                bitrateKbps: isFLAC ? nil : 320)
+            if let kbps = formatInfo.bitrateKbps, track.duration > 0 {
+                formatInfo.fileSizeBytes =
+                    Int64(Double(kbps) * 1000 * track.duration / 8)
+                formatInfo.fileSizeEstimated = true
+            }
             return StreamInfo(url: url, quality: label, ext: ext,
-                              kind: isHLS ? .hls : .direct)
+                              kind: isHLS ? .hls : .direct,
+                              formatInfo: formatInfo)
         }
         AppLog.error("Tidal", "三档全拿不到播放地址(token 过期/没会员/地区限制?)")
         throw MultiSourceError.unplayable(
@@ -1016,7 +1089,9 @@ enum DeezerService {
                 album: albumTitle,
                 coverURL: cover.flatMap { URL(string: $0) },
                 duration: TimeInterval(ExtraJSON.int(item["duration"]) ?? 0),
-                qualityLabel: "FLAC")
+                qualityLabel: "FLAC",
+                formatInfo: AudioFormatInfo(
+                    format: "FLAC", sampleRateHz: 44_100, bitDepth: 16))
         }
     }
 
@@ -1045,7 +1120,9 @@ enum DeezerService {
             album: album.flatMap { ExtraJSON.string($0["title"]) } ?? "",
             coverURL: cover.flatMap { URL(string: $0) },
             duration: TimeInterval(ExtraJSON.int(item["duration"]) ?? 0),
-            qualityLabel: "FLAC")
+            qualityLabel: "FLAC",
+            formatInfo: AudioFormatInfo(
+                format: "FLAC", sampleRateHz: 44_100, bitDepth: 16))
     }
 
     private static func publicGET(_ path: String,
@@ -1128,6 +1205,23 @@ enum DeezerService {
     struct DownloadInfo {
         let url: URL
         let format: String // FLAC / MP3_320 / MP3_128
+        var fileSizeBytes: Int64? = nil
+        var formatInfo: AudioFormatInfo {
+            switch format {
+            case "FLAC":
+                return AudioFormatInfo(
+                    format: "FLAC", sampleRateHz: 44_100, bitDepth: 16,
+                    fileSizeBytes: fileSizeBytes)
+            case "MP3_320":
+                return AudioFormatInfo(
+                    format: "MP3", sampleRateHz: 44_100, bitrateKbps: 320,
+                    fileSizeBytes: fileSizeBytes)
+            default:
+                return AudioFormatInfo(
+                    format: "MP3", sampleRateHz: 44_100, bitrateKbps: 128,
+                    fileSizeBytes: fileSizeBytes)
+            }
+        }
         var ext: String { format == "FLAC" ? "flac" : "mp3" }
         var qualityLabel: String {
             format == "FLAC" ? "Deezer · FLAC"
@@ -1177,10 +1271,19 @@ enum DeezerService {
         for formats in [["FLAC", "MP3_320", "MP3_128"],
                         ["MP3_320", "MP3_128"], ["MP3_128"]] {
             do {
-                let info = try await mediaURL(licenseToken: session.licenseToken,
+                var info = try await mediaURL(licenseToken: session.licenseToken,
                                               trackToken: trackToken,
                                               formats: formats)
-                AppLog.log("Deezer", "下载地址成功 format=\(info.format) \(AppLog.url(info.url))")
+                // song.getData 带各档文件大小
+                let sizeKey = info.format == "FLAC" ? "FILESIZE_FLAC"
+                    : (info.format == "MP3_320" ? "FILESIZE_MP3_320"
+                       : "FILESIZE_MP3_128")
+                if let size = ExtraJSON.int(results[sizeKey])
+                    ?? fallback.flatMap({ ExtraJSON.int($0[sizeKey]) }),
+                   size > 0 {
+                    info.fileSizeBytes = Int64(size)
+                }
+                AppLog.log("Deezer", "下载地址成功 format=\(info.format) 大小=\(info.fileSizeBytes.map { String($0) } ?? "?")B \(AppLog.url(info.url))")
                 return info
             } catch let error as MultiSourceError {
                 if case .unplayable(let message) = error {
