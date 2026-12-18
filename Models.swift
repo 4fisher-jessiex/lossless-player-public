@@ -1,48 +1,32 @@
 import Foundation
 import UIKit
 
-/// 音源:本地文件 / Qobuz / 网易云 / QQ 音乐 / 酷狗 / 咪咕 /
-/// 私人服务器(Subsonic/Navidrome,自己的歌)。
-/// Spotify、Apple Music 是 DRM 加密拿不到音频文件,不做音源,
-/// 只在发现页做榜单同步后去其他音源匹配播放;汽水音乐没有公开接口,做不了。
+/// 音源:本地文件 / 私人服务器(Subsonic/Navidrome,自己的歌)/
+/// Qobuz(无损)。只保留这两家在线音源,私人服务器优先。
+/// QQ 音乐只在发现页提供榜单列表,点歌走私人服务器->Qobuz
+/// 匹配播放,不作音源。
 enum TrackSource: String, CaseIterable {
     case local
-    case qobuz
-    case netease
-    case qq
-    case kugou
-    case migu
     case subsonic
+    case qobuz
 
     var label: String {
         switch self {
         case .local: return "本地"
-        case .qobuz: return "Qobuz"
-        case .netease: return "网易云"
-        case .qq: return "QQ音乐"
-        case .kugou: return "酷狗"
-        case .migu: return "咪咕"
         case .subsonic: return "私人服务器"
+        case .qobuz: return "Qobuz"
         }
     }
 
-    /// 走多音源管线边下边播的在线音源(下载/缓存/纯流三模式、
-    /// 已下载标记、队列混排都复用 MultiSourceStore)。
-    /// 私人服务器也算:stream 接口拿原始文件,落点逻辑和多音源一致。
-    var isMultiSource: Bool {
-        switch self {
-        case .netease, .qq, .kugou, .migu, .subsonic: return true
-        case .local, .qobuz: return false
-        }
-    }
+    /// 走边下边播管线(下载/缓存/纯流三模式、已下载标记、
+    /// 队列混排都复用 MultiSourceStore)的音源:私人服务器。
+    /// stream 接口拿原始文件,落点逻辑和 Qobuz 一致。
+    var isMultiSource: Bool { self == .subsonic }
 
-    /// 播不了时自动换源的顺序:Qobuz 优先(无损),再依次其他家。
-    /// 很多歌某一家没版权,五家轮着找,总有一家能播。
-    /// 私人服务器不进兜底链:不拿自己曲库去匹配榜单歌
-    /// (服务器没开还会白等超时);但服务器歌播不了时,
-    /// 会按这个顺序去其他音源找同名歌。
-    static let fallbackOrder: [TrackSource] =
-        [.qobuz, .netease, .qq, .kugou, .migu]
+    /// 播不了时自动换源的顺序:私人服务器第一(自己的歌,
+    /// 原始音质),再 Qobuz(无损)。两家都没有就报错提示。
+    /// 换到私人服务器时按歌名歌手在服务器搜索匹配,没有就跳过。
+    static let fallbackOrder: [TrackSource] = [.subsonic, .qobuz]
 }
 
 /// 一首歌曲:本地文件,或云端曲目(还没下载,边下边播)
@@ -54,7 +38,7 @@ struct Track: Identifiable, Hashable {
         if let qobuzId { return "qobuz:\(qobuzId)" }
         return url.path
     }
-    /// 本地文件路径;云端曲目是占位 URL(qobuz://pending/…、netease://… 等),
+    /// 本地文件路径;云端曲目是占位 URL(qobuz://pending/…、subsonic://… 等),
     /// 下载缓存完成后由播放引擎换成本地文件路径
     var url: URL
     var title: String
@@ -63,21 +47,19 @@ struct Track: Identifiable, Hashable {
     var duration: TimeInterval
     var coverData: Data?
     var embeddedLyrics: String?
-    /// 音质信息,如 "FLAC 24bit/192kHz"、"网易云 · 320kbps"
+    /// 音质信息,如 "FLAC 24bit/192kHz"、"私人服务器 · FLAC"
     var qualityText: String
     /// Qobuz 曲目 id;nil = 非 Qobuz 歌。榜单歌点播时先为 nil,
-    /// 播放前自动去 Qobuz 搜同名同歌手匹配后填上
+    /// 播放前先去私人服务器、再去 Qobuz 搜同名同歌手匹配后填上
     var qobuzId: String? = nil
     /// 云端封面图地址(搜索结果/榜单带图时用,本地无封面数据时显示)
     var coverURL: URL? = nil
     /// 音源;nil 时按 qobuzId 推断(有 qobuzId 是 Qobuz,否则本地),
     /// 兼容旧构造点
     var source: TrackSource? = nil
-    /// 音源内的曲目 id:网易云歌曲 id / QQ songmid / 酷狗 hash /
-    /// 咪咕 contentId / Qobuz id / Subsonic 歌曲 id
+    /// 音源内的曲目 id:Qobuz id / Subsonic 歌曲 id
     var sourceId: String? = nil
-    /// 音源附加参数:酷狗拿播放地址要 album_id,存在这里;
-    /// 私人服务器存文件后缀(flac/mp3…),下载落盘定扩展名用
+    /// 音源附加参数:私人服务器存文件后缀(flac/mp3…),下载落盘定扩展名用
     var sourceExtra: String? = nil
 
     /// 显示兜底:标题/歌手/专辑为空或纯空格时绝不显示空白
