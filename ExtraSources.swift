@@ -449,6 +449,142 @@ enum TidalService {
         }
     }
 
+    // MARK: 发现页官方歌单(没登录返回空,板块不显示)
+
+    struct Playlist: Identifiable {
+        let id: String // uuid
+        let title: String
+        let subtitle: String
+        let coverURL: URL?
+    }
+
+    private static func coverURL(uuid: String?) -> URL? {
+        guard let uuid, !uuid.isEmpty else { return nil }
+        let path = uuid.replacingOccurrences(of: "-", with: "/")
+        return URL(string:
+            "https://resources.tidal.com/images/\(path)/320x320.jpg")
+    }
+
+    private static func parseTrack(_ item: [String: Any]) -> SourceTrack? {
+        guard let id = ExtraJSON.string(item["id"]),
+              let title = ExtraJSON.string(item["title"]) else { return nil }
+        let artist = (item["artist"] as? [String: Any])
+            .flatMap { ExtraJSON.string($0["name"]) }
+            ?? ((item["artists"] as? [[String: Any]])?.first
+                .flatMap { ExtraJSON.string($0["name"]) } ?? "")
+        let album = item["album"] as? [String: Any]
+        let tags = (item["mediaMetadata"] as? [String: Any])?["tags"]
+            as? [String] ?? []
+        let quality = tags.contains("HIRES_LOSSLESS") ? "Hi-Res FLAC"
+            : (ExtraJSON.string(item["audioQuality"]) == "LOSSLESS"
+               ? "FLAC" : "AAC")
+        return SourceTrack(
+            source: .tidal, sourceId: id, title: title, artist: artist,
+            album: album.flatMap { ExtraJSON.string($0["title"]) } ?? "",
+            coverURL: coverURL(uuid: album.flatMap {
+                ExtraJSON.string($0["cover"]) }),
+            duration: TimeInterval(ExtraJSON.int(item["duration"]) ?? 0),
+            qualityLabel: quality)
+    }
+
+    /// 递归收集响应里的歌单对象(uuid/title/numberOfTracks/image),
+    /// promotions 与 pages/home 形状不一,统一这么捞
+    private static func collectPlaylists(_ value: Any,
+                                         into: inout [Playlist],
+                                         seen: inout Set<String>) {
+        if let dict = value as? [String: Any] {
+            if let uuid = ExtraJSON.string(dict["uuid"]),
+               let title = ExtraJSON.string(dict["title"]),
+               !seen.contains(uuid) {
+                seen.insert(uuid)
+                let count = ExtraJSON.int(dict["numberOfTracks"]) ?? 0
+                into.append(Playlist(
+                    id: uuid, title: title,
+                    subtitle: count > 0 ? "\(count) 首" : "Tidal 官方歌单",
+                    coverURL: coverURL(uuid:
+                        ExtraJSON.string(dict["image"])
+                        ?? ExtraJSON.string(dict["squareImage"]))))
+            }
+            // promotions 形状:type=PLAYLIST + artifactId/header
+            if ExtraJSON.string(dict["type"]) == "PLAYLIST",
+               let uuid = ExtraJSON.string(dict["artifactId"]),
+               let title = ExtraJSON.string(dict["header"]),
+               !seen.contains(uuid) {
+                seen.insert(uuid)
+                into.append(Playlist(
+                    id: uuid, title: title,
+                    subtitle: ExtraJSON.string(dict["text"])
+                        ?? "Tidal 官方推荐",
+                    coverURL: coverURL(uuid:
+                        ExtraJSON.string(dict["image"]))))
+            }
+            for child in dict.values {
+                collectPlaylists(child, into: &into, seen: &seen)
+            }
+        } else if let list = value as? [Any] {
+            for child in list {
+                collectPlaylists(child, into: &into, seen: &seen)
+            }
+        }
+    }
+
+    /// Tidal 官方推荐歌单:先 promotions,没捞到再试 pages/home
+    static func featuredPlaylists() async -> [Playlist] {
+        guard let creds = await credentials(), creds.isValid else {
+            AppLog.log("Tidal", "发现歌单跳过:没登录")
+            return []
+        }
+        for (path, query) in [
+            ("/promotions", ["countryCode": creds.countryCode,
+                             "limit": "50", "offset": "0"]),
+            ("/pages/home", ["countryCode": creds.countryCode,
+                             "locale": "en_US", "deviceType": "BROWSER"]),
+        ] {
+            guard let (status, data) = await get(
+                path: path, query: query, token: creds.accessToken),
+                status == 200, let dict = ExtraJSON.dict(data) else {
+                AppLog.warn("Tidal", "发现歌单 \(path) 失败")
+                continue
+            }
+            var playlists: [Playlist] = []
+            var seen: Set<String> = []
+            collectPlaylists(dict, into: &playlists, seen: &seen)
+            AppLog.log("Tidal", "发现歌单 \(path) 捞到 \(playlists.count) 张")
+            if !playlists.isEmpty {
+                return Array(playlists.prefix(20))
+            }
+        }
+        return []
+    }
+
+    /// 官方歌单曲目:playlists/{uuid}/items,items[].item 是曲目
+    static func playlistTracks(uuid: String) async -> [SourceTrack] {
+        guard let creds = await credentials(), creds.isValid else {
+            return []
+        }
+        for path in ["/playlists/\(uuid)/items",
+                     "/playlists/\(uuid)/tracks"] {
+            guard let (status, data) = await get(
+                path: path,
+                query: ["countryCode": creds.countryCode,
+                        "limit": "100", "offset": "0"],
+                token: creds.accessToken),
+                status == 200, let dict = ExtraJSON.dict(data),
+                let items = dict["items"] as? [[String: Any]] else {
+                continue
+            }
+            let tracks = items.compactMap { entry -> SourceTrack? in
+                if let inner = entry["item"] as? [String: Any] {
+                    return parseTrack(inner)
+                }
+                return parseTrack(entry)
+            }
+            AppLog.log("Tidal", "歌单曲目 \(path) 返回 \(tracks.count) 首")
+            if !tracks.isEmpty { return tracks }
+        }
+        return []
+    }
+
     /// 播放/下载地址:LOSSLESS 优先,HI_RES_LOSSLESS 次之。
     /// 接受三种 manifest:BTS 直链(kind=.direct)、EMU/HLS
     /// (kind=.hls,流播给 AVPlayer、下载拼分段)、DASH
@@ -557,15 +693,23 @@ enum TidalService {
 
 // MARK: - Deezer
 
-/// gw-light 会话缓存:checkForm(api_token)+ license_token + 无损权限
+/// gw-light 会话缓存:sid + checkForm(api_token)+ license_token
+/// + 无损权限。checkForm 绑定 deezer.ping 发的 sid 会话:
+/// 不先 ping 拿 sid、后续请求不带 sid cookie,网关就以
+/// CSRF/VALID_TOKEN_REQUIRED 拒掉带 api_token 的调用
+/// (实机:getUserData 成功,song.getData 返回 83B gw error)。
+/// deemix/streamrip/sonora 都是 ping -> getUserData -> 带
+/// arl+sid 两 cookie 调 gw。
 actor DeezerSession {
     static let shared = DeezerSession()
+    private var sid: String?
     private var checkForm: String?
     private var licenseToken: String?
     private var canLossless = false
     private var userId: String?
 
     func reset() {
+        sid = nil
         checkForm = nil
         licenseToken = nil
         canLossless = false
@@ -573,6 +717,7 @@ actor DeezerSession {
     }
 
     struct Info {
+        let sid: String
         let checkForm: String
         let licenseToken: String
         let canLossless: Bool
@@ -582,13 +727,17 @@ actor DeezerSession {
     /// 抛错带步骤名:界面能显示卡在 getUserData 哪一步,
     /// 不再所有失败都吞成 nil 显示缓存 0%。
     func info(arl: String) async throws -> Info {
-        if let checkForm, let licenseToken, let userId {
+        if let sid, let checkForm, let licenseToken, let userId {
             AppLog.log("Deezer", "会话缓存命中,无损权限=\(canLossless ? "有" : "无")")
-            return Info(checkForm: checkForm, licenseToken: licenseToken,
+            return Info(sid: sid, checkForm: checkForm,
+                        licenseToken: licenseToken,
                         canLossless: canLossless, userId: userId)
         }
+        // 先 ping 开会话拿 sid,checkForm 绑这个 sid
+        let newSid = try await DeezerService.ping(arl: arl)
         let dict = try await DeezerService.gwLight(
-            method: "deezer.getUserData", apiToken: "", arl: arl, body: [:],
+            method: "deezer.getUserData", apiToken: "", arl: arl,
+            sid: newSid, body: [:],
             step: "Deezer 登录校验(getUserData)")
         guard let results = dict["results"] as? [String: Any],
               let form = ExtraJSON.string(results["checkForm"]),
@@ -612,12 +761,14 @@ actor DeezerSession {
         let quality = options["web_sound_quality"] as? [String: Any]
         let lossless = ExtraJSON.bool(quality?["lossless"])
             || ExtraJSON.bool(options["web_lossless"])
+        sid = newSid
         checkForm = form
         licenseToken = license
         canLossless = lossless
         userId = uid
         AppLog.log("Deezer", "登录校验成功,无损权限=\(lossless ? "有" : "无")")
-        return Info(checkForm: form, licenseToken: license,
+        return Info(sid: newSid, checkForm: form,
+                    licenseToken: license,
                     canLossless: lossless, userId: uid)
     }
 }
@@ -627,11 +778,107 @@ enum DeezerService {
         await MainActor.run { ExtraSourceStore.shared.deezerARL }
     }
 
-    /// gw-light 调用:POST,ARL cookie,body 是 JSON。
+    /// 开会话:GET deezer.ping 拿 SESSION(sid)。
+    /// checkForm 绑定 sid,后续 gw 请求必须带 sid cookie,
+    /// 否则网关以 CSRF/VALID_TOKEN_REQUIRED 拒绝。
+    static func ping(arl: String) async throws -> String {
+        var comps = URLComponents(
+            string: "https://www.deezer.com/ajax/gw-light.php")!
+        comps.queryItems = [
+            URLQueryItem(name: "method", value: "deezer.ping"),
+            URLQueryItem(name: "input", value: "3"),
+            URLQueryItem(name: "api_version", value: "1.0"),
+            URLQueryItem(name: "api_token", value: ""),
+        ]
+        guard let url = comps.url else {
+            throw MultiSourceError.unplayable("Deezer ping 地址拼不出来")
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("arl=\(arl)", forHTTPHeaderField: "Cookie")
+        request.setValue("https://www.deezer.com/", forHTTPHeaderField: "Referer")
+        request.setValue(MultiSourceService.browserUA,
+                         forHTTPHeaderField: "User-Agent")
+        AppLog.log("Deezer", "ping 开会话(deezer.ping)")
+        let data: Data
+        do {
+            (data, _) = try await URLSession.shared.data(for: request)
+        } catch {
+            AppLog.error("Deezer", "ping 网络失败:\(error.localizedDescription)")
+            throw MultiSourceError.unplayable(
+                "Deezer 登录校验失败:ping 网络失败")
+        }
+        guard let dict = ExtraJSON.dict(data),
+              let results = dict["results"] as? [String: Any],
+              let sid = ExtraJSON.string(results["SESSION"]),
+              !sid.isEmpty else {
+            AppLog.error("Deezer", "ping 返回里没有 SESSION(\(data.count)B)")
+            throw MultiSourceError.unplayable(
+                "Deezer 登录校验失败:ping 没拿到会话")
+        }
+        AppLog.log("Deezer", "ping 成功,已拿 sid")
+        return sid
+    }
+
+    /// gw error 具体内容(脱敏:只留错误键名与短消息,
+    /// 长串/疑似 token 一律截断打码)
+    static func gwErrorText(_ gwError: Any) -> String {
+        func clean(_ text: String) -> String {
+            let trimmed = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            return trimmed.count > 80
+                ? String(trimmed.prefix(80)) + "…" : trimmed
+        }
+        if let dict = gwError as? [String: Any] {
+            return dict.keys.sorted().map { key in
+                let value = dict[key]
+                if let text = value as? String {
+                    return "\(key): \(clean(text))"
+                }
+                if let nested = value as? [String: Any] {
+                    let message = ExtraJSON.string(nested["message"])
+                        ?? ExtraJSON.string(nested["code"]) ?? ""
+                    return message.isEmpty ? key
+                        : "\(key): \(clean(message))"
+                }
+                return key
+            }.joined(separator: "; ")
+        }
+        if let list = gwError as? [Any] {
+            return list.compactMap { ($0 as? String).map(clean) }
+                .joined(separator: "; ")
+        }
+        if let text = gwError as? String { return clean(text) }
+        return "未知 gw error"
+    }
+
+    /// 带会话的 gw 调用:失败先刷新会话(ping+getUserData)
+    /// 重试一次——checkForm 过期就是这么表现的
+    static func gwAuthed(method: String, arl: String,
+                         body: [String: Any], step: String) async throws
+        -> [String: Any] {
+        let session = try await DeezerSession.shared.info(arl: arl)
+        do {
+            return try await gwLight(
+                method: method, apiToken: session.checkForm, arl: arl,
+                sid: session.sid, body: body, step: step)
+        } catch {
+            AppLog.warn("Deezer", "\(step)失败,刷新会话重试一次")
+            await DeezerSession.shared.reset()
+            let fresh = try await DeezerSession.shared.info(arl: arl)
+            return try await gwLight(
+                method: method, apiToken: fresh.checkForm, arl: arl,
+                sid: fresh.sid, body: body, step: step)
+        }
+    }
+
+    /// gw-light 调用:POST,arl+sid 两 cookie,body 是 JSON
+    /// (Content-Type 按网页播放器用 text/plain)。
     /// 15 秒超时;网络/HTTP/gw error 都抛带步骤名的错,
-    /// 不吞成 nil(吞了界面只会一直显示缓存 0%)。
+    /// gw error 具体内容记日志(脱敏),不吞成 nil。
     static func gwLight(method: String, apiToken: String, arl: String,
-                        body: [String: Any], step: String) async throws
+                        sid: String, body: [String: Any],
+                        step: String) async throws
         -> [String: Any] {
         var comps = URLComponents(string: "https://www.deezer.com/ajax/gw-light.php")!
         comps.queryItems = [
@@ -639,6 +886,9 @@ enum DeezerService {
             URLQueryItem(name: "input", value: "3"),
             URLQueryItem(name: "api_version", value: "1.0"),
             URLQueryItem(name: "api_token", value: apiToken),
+            URLQueryItem(name: "cid",
+                         value: String(Int(Date().timeIntervalSince1970
+                                           * 1000) % 1_000_000_000)),
         ]
         guard let url = comps.url else {
             throw MultiSourceError.unplayable("\(step):地址拼不出来")
@@ -646,8 +896,10 @@ enum DeezerService {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
-        request.setValue("arl=\(arl)", forHTTPHeaderField: "Cookie")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("arl=\(arl); sid=\(sid)",
+                         forHTTPHeaderField: "Cookie")
+        request.setValue("text/plain;charset=UTF-8",
+                         forHTTPHeaderField: "Content-Type")
         request.setValue("https://www.deezer.com/", forHTTPHeaderField: "Referer")
         request.setValue(MultiSourceService.browserUA,
                          forHTTPHeaderField: "User-Agent")
@@ -679,9 +931,10 @@ enum DeezerService {
                 || (gwError as? [Any])?.isEmpty == false
                 || (gwError as? String).map { !$0.isEmpty } == true
             if hasError {
-                AppLog.error("Deezer", "\(step)gw error 字段非空(ARL 过期或请求被拒)")
+                let detail = gwErrorText(gwError)
+                AppLog.error("Deezer", "\(step)gw error: \(detail)")
                 throw MultiSourceError.unplayable(
-                    "\(step)失败:Deezer 返回错误(ARL 过期或请求被拒)")
+                    "\(step)失败:\(detail)")
             }
         }
         return dict
@@ -740,6 +993,111 @@ enum DeezerService {
         }
     }
 
+    // MARK: 发现页官方榜单/歌单(公开接口,没填 ARL 也显示;
+    // 点歌播放才需要 ARL)
+
+    struct Playlist: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let coverURL: URL?
+    }
+
+    private static func parseTrack(_ item: [String: Any]) -> SourceTrack? {
+        guard let id = ExtraJSON.string(item["id"]),
+              let title = ExtraJSON.string(item["title"]) else { return nil }
+        let artist = (item["artist"] as? [String: Any])
+            .flatMap { ExtraJSON.string($0["name"]) } ?? ""
+        let album = item["album"] as? [String: Any]
+        let cover = album.flatMap {
+            ExtraJSON.string($0["cover_medium"])
+                ?? ExtraJSON.string($0["cover"])
+        }
+        return SourceTrack(
+            source: .deezer, sourceId: id, title: title, artist: artist,
+            album: album.flatMap { ExtraJSON.string($0["title"]) } ?? "",
+            coverURL: cover.flatMap { URL(string: $0) },
+            duration: TimeInterval(ExtraJSON.int(item["duration"]) ?? 0),
+            qualityLabel: "FLAC")
+    }
+
+    private static func publicGET(_ path: String,
+                                  query: [String: String] = [:])
+        async -> [String: Any]? {
+        var comps = URLComponents(string: "https://api.deezer.com" + path)!
+        if !query.isEmpty {
+            comps.queryItems = query.map {
+                URLQueryItem(name: $0.key, value: $0.value)
+            }
+        }
+        guard let url = comps.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        guard let (data, response) =
+                try? await URLSession.shared.data(for: request) else {
+            AppLog.error("Deezer", "公开接口 \(path) 网络失败")
+            return nil
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        AppLog.log("Deezer", "GET \(path) -> HTTP \(status)(\(data.count)B)")
+        guard status == 200, let dict = ExtraJSON.dict(data) else {
+            return nil
+        }
+        if let error = dict["error"] as? [String: Any], !error.isEmpty {
+            AppLog.warn("Deezer", "公开接口 \(path) 返回 error")
+            return nil
+        }
+        return dict
+    }
+
+    /// Deezer 官方热门单曲榜 chart/0/tracks
+    static func chartTracks() async -> [SourceTrack] {
+        guard let dict = await publicGET("/chart/0/tracks",
+                                         query: ["limit": "20"]),
+              let items = dict["data"] as? [[String: Any]] else {
+            return []
+        }
+        let tracks = items.compactMap { parseTrack($0) }
+        AppLog.log("Deezer", "官方榜单返回 \(tracks.count) 首")
+        return tracks
+    }
+
+    /// Deezer 官方热门歌单 chart/0/playlists
+    static func chartPlaylists() async -> [Playlist] {
+        guard let dict = await publicGET("/chart/0/playlists",
+                                         query: ["limit": "20"]),
+              let items = dict["data"] as? [[String: Any]] else {
+            return []
+        }
+        let playlists = items.compactMap { item -> Playlist? in
+            guard let id = ExtraJSON.string(item["id"]),
+                  let title = ExtraJSON.string(item["title"]) else {
+                return nil
+            }
+            let count = ExtraJSON.int(item["nb_tracks"]) ?? 0
+            let cover = ExtraJSON.string(item["picture_medium"])
+                ?? ExtraJSON.string(item["picture"])
+            return Playlist(
+                id: id, title: title,
+                subtitle: count > 0 ? "\(count) 首" : "Deezer 官方歌单",
+                coverURL: cover.flatMap { URL(string: $0) })
+        }
+        AppLog.log("Deezer", "官方歌单返回 \(playlists.count) 张")
+        return playlists
+    }
+
+    /// 官方歌单曲目 playlist/{id}/tracks
+    static func playlistTracks(id: String) async -> [SourceTrack] {
+        guard let dict = await publicGET("/playlist/\(id)/tracks",
+                                         query: ["limit": "100"]),
+              let items = dict["data"] as? [[String: Any]] else {
+            return []
+        }
+        let tracks = items.compactMap { parseTrack($0) }
+        AppLog.log("Deezer", "歌单曲目返回 \(tracks.count) 首")
+        return tracks
+    }
+
     struct DownloadInfo {
         let url: URL
         let format: String // FLAC / MP3_320 / MP3_128
@@ -761,17 +1119,25 @@ enum DeezerService {
         }
         AppLog.log("Deezer", "取下载地址「\(track.title)」id=\(id)")
         let session = try await DeezerSession.shared.info(arl: arl)
-        let songDict = try await gwLight(
-            method: "song.getData", apiToken: session.checkForm, arl: arl,
-            body: ["sng_id": Int(id) ?? id],
+        // body 键名大写 SNG_ID、值字符串(deemix/streamrip 同款;
+        // 小写 sng_id 数字会被网关拒)
+        let songDict = try await gwAuthed(
+            method: "song.getData", arl: arl,
+            body: ["SNG_ID": id],
             step: "Deezer 取歌曲凭证(song.getData)")
         guard let results = songDict["results"] as? [String: Any] else {
             AppLog.error("Deezer", "song.getData 返回里没有 results")
             throw MultiSourceError.unplayable(
                 "Deezer 取歌曲凭证失败:返回里没有 results")
         }
-        // TRACK_TOKEN 正常在 results 顶层;个别曲目在 DATA 里
+        // TRACK_TOKEN 正常在 results 顶层;地区锁曲目在
+        // FALLBACK(同歌另一发行版)里,个别在 DATA 里
+        let fallback = results["FALLBACK"] as? [String: Any]
+        if fallback != nil {
+            AppLog.log("Deezer", "song.getData 带 FALLBACK(地区锁),用替代版")
+        }
         let trackToken = ExtraJSON.string(results["TRACK_TOKEN"])
+            ?? fallback.flatMap { ExtraJSON.string($0["TRACK_TOKEN"]) }
             ?? (results["DATA"] as? [String: Any])
                 .flatMap { ExtraJSON.string($0["TRACK_TOKEN"]) }
         guard let trackToken else {
