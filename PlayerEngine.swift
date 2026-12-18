@@ -186,6 +186,7 @@ final class PlayerEngine: NSObject, ObservableObject {
                 plannedNextIndex = nil
                 plannedNextTrackId = nil
                 clearPreparedNext()
+                precacheRequestedTrackId = nil
                 precacheNext()
             }
         }
@@ -203,7 +204,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     weak var multi: MultiSourceStore?
 
     /// 边听模式(设置存在 Qobuz 层,私人服务器共用同一设置)
-    private var streamMode: StreamCacheMode { qobuz?.streamMode ?? .download }
+    private var streamMode: StreamCacheMode { qobuz?.streamMode ?? .cache }
 
     static let eqFrequencies: [Float] = [60, 230, 910, 3600, 14000]
     static let eqPresets: [(name: String, gains: [Float])] = [
@@ -270,6 +271,10 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var preparedLocalFile: AVAudioFile?
     private var preparingNextId: String?
     private var lastPrepareCheck = Date.distantPast
+    /// 已为哪首下一首发过预缓存请求(防 tick 反复入队/挂回调);
+    /// 切歌/改队列/改模式时清掉重新评估
+    private var precacheRequestedTrackId: String?
+    private var precacheDeferredLoggedTrackId: String?
 
     private var isStreaming: Bool { streamPlayer != nil }
 
@@ -370,6 +375,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         clearPreparedNext()
         plannedNextIndex = nil
         plannedNextTrackId = nil
+        precacheRequestedTrackId = nil
         precacheNext()
     }
 
@@ -394,6 +400,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             clearPreparedNext()
             plannedNextIndex = nil
             plannedNextTrackId = nil
+            precacheRequestedTrackId = nil
             precacheNext()
         }
     }
@@ -492,6 +499,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         clearPreparedNext()
         plannedNextIndex = nil
         plannedNextTrackId = nil
+        precacheRequestedTrackId = nil
         teardownStream()
         playerNode.stop()
         isPlaying = false
@@ -568,6 +576,8 @@ final class PlayerEngine: NSObject, ObservableObject {
         userPausedWhileBuffering = false
         progressiveRestarted = false
         pendingProgressiveFeed = nil
+        precacheRequestedTrackId = nil
+        precacheDeferredLoggedTrackId = nil
         anchorPosition = 0
         anchorDate = nil
 
@@ -589,6 +599,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         } else {
             startLocalTrack(track, from: 0, autoplay: true)
         }
+        // 切歌即自动补歌词(原音源→LRCLIB→网易→QQ,缓存本地),
+        // 不等打开歌词页;失败静默,不影响播放
+        LyricsResolver.shared.prefetch(track: track, qobuz: qobuz)
         precacheNext()
         updateNowPlaying()
     }
@@ -630,8 +643,38 @@ final class PlayerEngine: NSObject, ObservableObject {
         preparingNextId = nil
     }
 
-    /// 下一首提前预缓存:云端歌排进缓存队列(当前歌缓存
-    /// 在前,串行不抢带宽),纯流模式下到临时目录/只取流
+    /// 现在能不能启动下一首预缓存。旧逻辑切歌立刻入队:
+    /// Qobuz 当前歌还在异步匹配时,下一首会先占队列;当前
+    /// 是 Qobuz、下一首是多音源(或反过来)时两条队列还会
+    /// 并行抢带宽。改成等当前歌已起播且自己的缓存下完/
+    /// 失败,或已临近结尾(剩 45 秒)才预缓存;tick 每 2 秒
+    /// 重新评估,无缝衔接不受影响(切歌前足够拼到 5%)。
+    private func canPrecacheNow() -> Bool {
+        guard let current = currentTrack,
+              !userPausedWhileBuffering else { return false }
+        let remaining = duration > 0 ? duration - currentTime : 0
+        if !current.isCloud {
+            return isPlaying
+        }
+        // 当前歌自己的边听缓存还在下:不抢,除非临近结尾
+        if cacheProgress != nil {
+            return (isPlaying || streamDidStartPlaying)
+                && remaining > 0 && remaining <= 45
+        }
+        // 还在匹配/取流/等 5% 起播:先让当前歌出声
+        if isBuffering, !streamDidStartPlaying, !isPlaying {
+            return false
+        }
+        // 纯流模式当前歌靠网络流播:临近结尾再预缓存下一首,
+        // 免得整首歌期间两条流抢带宽
+        if streamMode == .streamOnly, remaining > 60 {
+            return false
+        }
+        return isPlaying || streamDidStartPlaying
+    }
+
+    /// 下一首提前预缓存:当前歌起播且缓存不忙(或临近
+    /// 结尾)才排进缓存队列,纯流模式下到临时目录/只取流
     /// 预加载,保证切歌时至少缓存过 5% 能立刻出声。
     private func precacheNext() {
         guard let nextIndex = plannedNext(),
@@ -645,6 +688,19 @@ final class PlayerEngine: NSObject, ObservableObject {
             prepareNextIfPossible()
             return
         }
+        if precacheRequestedTrackId == nextTrack.id {
+            prepareNextIfPossible()
+            return
+        }
+        guard canPrecacheNow() else {
+            if precacheDeferredLoggedTrackId != nextTrack.id {
+                precacheDeferredLoggedTrackId = nextTrack.id
+                AppLog.log("衔接", "下一首预缓存延后「\(nextTrack.title)」:等当前歌起播且缓存不忙,不抢当前")
+            }
+            return
+        }
+        precacheRequestedTrackId = nextTrack.id
+        AppLog.log("衔接", "开始预缓存下一首「\(nextTrack.title)」音源=\(nextTrack.effectiveSource.label) 模式=\(streamMode.rawValue)")
         if nextTrack.effectiveSource.isMultiSource {
             multi?.cacheTrack(nextTrack, mode: streamMode,
                               priority: false,
@@ -757,7 +813,8 @@ final class PlayerEngine: NSObject, ObservableObject {
         QTrack(id: track.qobuzId ?? "",
                title: track.title,
                trackNumber: nil,
-               performerName: track.artist)
+               performerName: track.artist,
+               duration: track.duration > 0 ? Int(track.duration) : nil)
     }
 
     // MARK: 本地播放
@@ -1045,7 +1102,14 @@ final class PlayerEngine: NSObject, ObservableObject {
                 self.cacheProgress = qobuz.cacheFraction(forTrackId: qid) ?? 0
             }
 
-            // 2) 同时拿流地址用 AVPlayer 边下边播
+            // 2) 边听边缓存/下载模式先只走缓存:到 5% 边播,
+            //    不再同时另起直链流把同一首下两遍。缓存 3 秒
+            //    没到 5%/失败才拿流地址兜底。纯流模式直接流播。
+            if streamMode != .streamOnly {
+                AppLog.log("播放", "Qobuz 缓存优先:等缓存到 5% 边播,直链流只作兜底")
+                guard await self.waitForCacheFirst(
+                    generation: gen, attempt: attempt) else { return }
+            }
             do {
                 let (streamURL, formatId, streamFormat) =
                     try await qobuz.streamURL(trackId: qid)
@@ -1216,8 +1280,35 @@ final class PlayerEngine: NSObject, ObservableObject {
             }
             cacheProgress = multi.cacheFraction(key: track.id) ?? 0
         }
-        // 2) 同时拿流地址边下边播
+        // Deezer 没有可流播直链:只等边下边解密到 5% 边播,
+        // 不再走一遍注定抛错的取流(日志也少一串失败)
+        if track.effectiveSource == .deezer {
+            guard currentTrack?.isCloud == true else { return }
+            if cacheFailed {
+                handleSourceFailure(track, generation: gen, attempt: attempt)
+            } else {
+                waitingForCache = true
+                isBuffering = true
+                AppLog.log("播放", "Deezer 等边下边解密到 5% 边播")
+                if let feed = multi.progressiveFeed(key: track.id),
+                   feed.isReady, !feed.isFailed {
+                    offerProgressive(feed: feed, generation: gen,
+                                     attempt: attempt)
+                }
+            }
+            return
+        }
+        // 2) 私人服务器边听边缓存/下载模式先只走缓存:到
+        //    5% 边播,不再同时另起 stream.view 把同一首从
+        //    家里服务器下两遍。3 秒没到 5%/缓存失败才流兜底。
+        //    Tidal 保持原取流判断(DASH/HLS/直链),纯流直接流。
         Task { @MainActor in
+            if track.effectiveSource == .subsonic,
+               self.streamMode != .streamOnly {
+                AppLog.log("播放", "私人服务器缓存优先:等缓存到 5% 边播,直链流只作兜底")
+                guard await self.waitForCacheFirst(
+                    generation: gen, attempt: attempt) else { return }
+            }
             do {
                 let info = try await MultiSourceService.streamInfo(for: track)
                 guard self.generation == gen, self.attemptCounter == attempt
@@ -1317,6 +1408,39 @@ final class PlayerEngine: NSObject, ObservableObject {
                 self.streamAddressFailed(track, generation: gen, attempt: attempt)
             }
         }
+    }
+
+    /// 边听边缓存/边听边下载模式下,先只走缓存这一条路:
+    /// 缓存到约 5% 就边播,不再同时另起一条直链流把同一首
+    /// 歌下两遍(Qobuz/私人服务器旧逻辑双份流量,私人服务器
+    /// 上行小更明显,界面也像在自动下载)。给缓存 3 秒宽限:
+    /// 期间已边播/已切本地/已出声就不用流;缓存失败立刻
+    /// 放行流兜底;3 秒还没到 5%(队列被手动下载占着、
+    /// 网络慢)也放行流兜底,feed 之后到了再抢占/接上。
+    /// 返回 true = 需要启动直链流兜底。
+    private func waitForCacheFirst(generation gen: Int,
+                                   attempt: Int) async -> Bool {
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            guard generation == gen, attemptCounter == attempt else {
+                return false
+            }
+            if isProgressive || streamDidStartPlaying {
+                return false
+            }
+            if currentTrack?.isCloud == false {
+                return false // 缓存已整首下完切本地
+            }
+            if cacheFailed {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        guard generation == gen, attemptCounter == attempt,
+              !isProgressive, !streamDidStartPlaying,
+              currentTrack?.isCloud == true else { return false }
+        AppLog.log("播放", "缓存 3 秒还没到 5%,启动直链流兜底(缓存继续下)")
+        return true
     }
 
     /// 拿不到流地址:纯流模式或缓存已失败 -> 直接换源;
@@ -1701,6 +1825,8 @@ final class PlayerEngine: NSObject, ObservableObject {
         // 缓存下完/本地文件),切歌前备好
         if Date().timeIntervalSince(lastPrepareCheck) > 2 {
             lastPrepareCheck = Date()
+            // 预缓存门控:当前歌起播且缓存不忙/临近结尾才放行
+            precacheNext()
             prepareNextIfPossible()
         }
         // 云端:更新缓存进度;流播出声后关掉缓冲状态;超时没出声降级等缓存
