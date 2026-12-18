@@ -191,6 +191,12 @@ struct SongListView: View {
     @State private var expandedSections: Set<String> = []
     @State private var discoverRefreshToken = 0
     @StateObject private var discover = DiscoverModel()
+    /// 音源优先级(设置页改,这里决定搜索分区顺序,改完立即生效)
+    @AppStorage(SourcePriority.defaultsKey)
+    private var sourcePriorityRaw = SourcePriority.subsonicFirst.rawValue
+    private var sourcePriority: SourcePriority {
+        SourcePriority(rawValue: sourcePriorityRaw) ?? .subsonicFirst
+    }
     @FocusState private var searchFocused: Bool
     @State private var lastCollapseSignal = Date.distantPast
 
@@ -514,7 +520,7 @@ struct SongListView: View {
                     Text("登录 Qobuz 看官方推荐")
                         .font(.subheadline.bold())
                         .foregroundStyle(Color(.label))
-                    Text("点这里去 Qobuz 页填一次 token;点歌先找私人服务器、再找 Qobuz。")
+                    Text("点这里去 Qobuz 页填一次 token;点歌按音源优先级找歌。")
                         .font(.caption)
                         .foregroundStyle(Color(.secondaryLabel))
                         .multilineTextAlignment(.leading)
@@ -625,7 +631,7 @@ struct SongListView: View {
         }
     }
 
-    // MARK: 搜索结果(本地 / 私人服务器 / Qobuz,分区显示,私人服务器优先)
+    // MARK: 搜索结果(本地始终第一,之后私人服务器/Qobuz 按音源优先级排)
 
     private static let sectionPreviewCount = 8
 
@@ -640,12 +646,23 @@ struct SongListView: View {
             localTrackRows(visibleItems(filtered, sectionKey: "local"))
         }
 
-        // 私人服务器(配置过才搜,自己的歌原始音质)
-        if subsonic.isConfigured {
-            sourceSection(.subsonic)
+        // 在线两家按优先级排:优先的那家分区在前
+        if sourcePriority == .qobuzFirst {
+            qobuzSection
+            if subsonic.isConfigured {
+                sourceSection(.subsonic)
+            }
+        } else {
+            if subsonic.isConfigured {
+                sourceSection(.subsonic)
+            }
+            qobuzSection
         }
+    }
 
-        // Qobuz(无损,需登录)
+    /// Qobuz 分区(无损,需登录)
+    @ViewBuilder
+    private var qobuzSection: some View {
         sectionHeaderRow(title: "Qobuz", source: "无损 FLAC · 点歌边听边播",
                          sectionKey: "qobuz", totalCount: qobuzResults.count,
                          searching: isQobuzSearching)
@@ -863,7 +880,7 @@ struct SongListView: View {
 
 // MARK: - 设置
 
-/// 设置页:边听模式三选一 + 私人服务器 + 缓存管理 + 播放模式 + 补全入口
+/// 设置页:音源优先级 + 边听模式三选一 + 私人服务器 + 缓存管理 + 播放模式 + 补全入口
 struct SettingsView: View {
     @EnvironmentObject var library: LibraryManager
     @EnvironmentObject var player: PlayerEngine
@@ -872,9 +889,26 @@ struct SettingsView: View {
     @EnvironmentObject var subsonic: SubsonicStore
     @State private var cacheSize: Int64 = 0
     @State private var showClearCacheConfirm = false
+    /// 音源优先级,存 UserDefaults,改完立即生效
+    @AppStorage(SourcePriority.defaultsKey)
+    private var sourcePriorityRaw = SourcePriority.subsonicFirst.rawValue
 
     var body: some View {
         List {
+            Section {
+                Picker("音源优先级", selection: $sourcePriorityRaw) {
+                    ForEach(SourcePriority.allCases, id: \.rawValue) { priority in
+                        Text(priority.label).tag(priority.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .tint(Theme.accent)
+            } header: {
+                Text("音源优先级")
+            } footer: {
+                Text("搜索分区、榜单点歌和播不了自动换源,都先找优先的那家,没有再换另一家。本地音乐始终排第一。")
+            }
+
             Section {
                 ForEach(StreamCacheMode.allCases) { mode in
                     modeRow(mode)
