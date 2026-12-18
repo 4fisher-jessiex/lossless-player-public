@@ -1244,8 +1244,8 @@ final class MultiSourceStore: ObservableObject {
             }
         }
         do {
-            var concurrency: Int { (feed?.isReady ?? false) ? 8 : 3 }
-            var maxAhead: Int { (feed?.isReady ?? false) ? 16 : 4 }
+            var concurrency: Int { feed.isReady ? 8 : 3 }
+            var maxAhead: Int { feed.isReady ? 16 : 4 }
             var buffer: [Int: Data] = [:]
             var nextWrite = 0
             var nextLaunch = 0
@@ -1547,8 +1547,8 @@ final class MultiSourceStore: ObservableObject {
                 // 慢一点,后面段全进缓冲,界面进度 27% 但按序
                 // 写盘没过 5% 阈值,看着像没起播。过阈值后
                 // 放开 8 路/领先 16 段全速拼。
-                var concurrency: Int { (feed?.isReady ?? false) ? 8 : 3 }
-                var maxAhead: Int { (feed?.isReady ?? false) ? 16 : 4 }
+                var concurrency: Int { feed.isReady ? 8 : 3 }
+                var maxAhead: Int { feed.isReady ? 16 : 4 }
                 var buffer: [Int: Data] = [:]
                 var nextWrite = 1
                 var nextLaunch = 1
