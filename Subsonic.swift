@@ -468,6 +468,24 @@ enum SubsonicService {
         let label = lossless
             ? suffix.uppercased()
             : "\(suffix.uppercased())\(bitRate > 0 ? " \(bitRate)k" : "")"
+        // OpenSubsonic/Navidrome 可能带采样率/位深/大小/声道
+        var formatInfo = AudioFormatInfo(format: suffix.uppercased())
+        if bitRate > 0 { formatInfo.bitrateKbps = bitRate }
+        if let size = (item["size"] as? NSNumber)?.int64Value, size > 0 {
+            formatInfo.fileSizeBytes = size
+        }
+        if let rate = (item["samplingRate"] as? NSNumber)?.intValue,
+           rate > 0 {
+            formatInfo.sampleRateHz = rate
+        }
+        if let depth = (item["bitDepth"] as? NSNumber)?.intValue,
+           depth > 0 {
+            formatInfo.bitDepth = depth
+        }
+        if let channels = (item["channelCount"] as? NSNumber)?.intValue,
+           channels > 0 {
+            formatInfo.channels = channels
+        }
         return SourceTrack(
             source: .subsonic,
             sourceId: id,
@@ -484,7 +502,8 @@ enum SubsonicService {
             duration: TimeInterval(
                 (item["duration"] as? NSNumber)?.intValue ?? 0),
             qualityLabel: label,
-            extra: suffix)
+            extra: suffix,
+            formatInfo: formatInfo)
     }
 }
 
