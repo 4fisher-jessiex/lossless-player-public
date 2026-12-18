@@ -311,8 +311,19 @@ struct QobuzAPI {
         if let token = token {
             req.setValue(token, forHTTPHeaderField: "X-User-Auth-Token")
         }
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw QobuzError.badResponse }
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await URLSession.shared.data(for: req)
+        } catch {
+            AppLog.error("Qobuz", "GET \(path) 网络失败:\(error.localizedDescription)")
+            throw error
+        }
+        guard let http = resp as? HTTPURLResponse else {
+            AppLog.error("Qobuz", "GET \(path) 返回不是 HTTP 响应")
+            throw QobuzError.badResponse
+        }
+        AppLog.log("Qobuz", "GET \(path) -> HTTP \(http.statusCode)(\(data.count)B)")
         guard http.statusCode == 200 else {
             let msg = String(data: data, encoding: .utf8) ?? ""
             throw QobuzError.httpError(http.statusCode, msg)
@@ -340,11 +351,14 @@ struct QobuzAPI {
         let ts = String(Int(Date().timeIntervalSince1970))
         let raw = "trackgetFileUrlformat_id\(formatId)intent\(intent)track_id\(trackId)\(ts)\(secret)"
         let sig = md5Hex(raw)
+        AppLog.log("Qobuz", "getFileUrl track=\(trackId) format_id=\(formatId) intent=\(intent)")
         let data = try await get(path: "/track/getFileUrl",
                                  query: ["track_id": trackId, "format_id": formatId,
                                          "intent": intent, "request_ts": ts, "request_sig": sig],
                                  appId: appId, token: token)
-        return try JSONDecoder().decode(QFileURLResponse.self, from: data)
+        let info = try JSONDecoder().decode(QFileURLResponse.self, from: data)
+        AppLog.log("Qobuz", "getFileUrl format_id=\(formatId) 返回 mime=\(info.mime_type ?? "(空)") 采样率=\(info.sampling_rate.map { String($0) } ?? "(空)") 有URL=\(info.url?.isEmpty == false ? "是" : "否")")
+        return info
     }
 
     static func album(albumId: String, appId: String, token: String) async throws -> QAlbum {
@@ -1114,7 +1128,7 @@ final class QobuzDownloader: ObservableObject {
         let cleanToken = inputToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty, !cleanToken.isEmpty, !isLoggingIn else { return }
         guard Secrets.hasQobuzCredentials else {
-            errorMessage = "这个安装包没注入 Qobuz app 凭证,Qobuz 功能不可用(其他音源不受影响)。"
+            errorMessage = "这个安装包没注入 Qobuz app 凭证,Qobuz 功能不可用(私人服务器不受影响)。"
             return
         }
         isLoggingIn = true
@@ -1414,10 +1428,14 @@ final class QobuzDownloader: ObservableObject {
     func cacheTrack(_ track: QTrack, priority: Bool,
                     completion: @escaping (URL?) -> Void) {
         if let local = localFileURL(forTrackId: track.id) {
+            AppLog.log("Qobuz", "缓存「\(track.title ?? track.id)」本地已有 \(local.lastPathComponent)")
             completion(local)
             return
         }
-        guard streamMode != .streamOnly else { return }
+        guard streamMode != .streamOnly else {
+            AppLog.log("Qobuz", "纯流模式不缓存「\(track.title ?? track.id)」")
+            return
+        }
         cacheHandlers[track.id, default: []].append(completion)
         if priority,
            let idx = queue.firstIndex(where: {
@@ -1440,6 +1458,7 @@ final class QobuzDownloader: ObservableObject {
             $0.trackId == track.id && ($0.state == .pending || $0.state == .downloading)
         }
         if !queued {
+            AppLog.warn("Qobuz", "缓存没入队(没登录?)「\(track.title ?? track.id)」")
             fireCacheHandlers(trackId: track.id, url: nil)
         }
     }
@@ -1452,31 +1471,45 @@ final class QobuzDownloader: ObservableObject {
     /// 拿流播地址:和下载同一套 getFileUrl,音质 27->7->6->5 降档
     func streamURL(trackId: String) async throws -> (url: URL, formatId: String) {
         let token = try requireToken()
+        AppLog.log("Qobuz", "取流地址 track=\(trackId)")
         for formatId in ["27", "7", "6", "5"] {
-            if let u = try? await QobuzAPI.fileURL(
-                trackId: trackId, formatId: formatId,
-                appId: appId, secret: appSecret, token: token),
-               !u.isEmpty, let url = URL(string: u) {
-                return (url, formatId)
+            do {
+                if let u = try await QobuzAPI.fileURL(
+                    trackId: trackId, formatId: formatId,
+                    appId: appId, secret: appSecret, token: token),
+                   !u.isEmpty, let url = URL(string: u) {
+                    AppLog.log("Qobuz", "取流成功 format_id=\(formatId) \(AppLog.url(url))")
+                    return (url, formatId)
+                }
+                AppLog.warn("Qobuz", "format_id=\(formatId) 没给 URL,降档")
+            } catch {
+                AppLog.warn("Qobuz", "format_id=\(formatId) 失败:\(error.localizedDescription),降档")
             }
         }
+        AppLog.error("Qobuz", "四档全拿不到流地址 track=\(trackId)")
         throw QobuzError.noDownloadURL
     }
 
     /// 榜单歌匹配:按「歌名 歌手」搜 Qobuz,挑最像的一首;
     /// 分数不够返回 nil(宁可提示没找到,不乱播错歌)。
-    /// quiet=true 时未登录不弹提示(换源兜底链里用,后面还有其他音源)
+    /// quiet=true 时未登录不弹提示(换源兜底链里用)
     func resolveTrack(title: String, artist: String,
                       quiet: Bool = false) async -> QSearchTrackItem? {
         guard let token = try? requireToken() else {
+            AppLog.warn("换源", "Qobuz 没登录,跳过匹配「\(title)」")
             if !quiet {
                 errorMessage = "先在 Qobuz 标签页登录,才能播榜单里的歌。"
             }
             return nil
         }
+        AppLog.log("换源", "在 Qobuz 找「\(title)」- \(artist)")
         let query = "\(title) \(artist)".trimmingCharacters(in: .whitespaces)
         guard let results = try? await QobuzAPI.searchTracks(
-            query: query, appId: appId, token: token) else { return nil }
+            query: query, appId: appId, token: token) else {
+            AppLog.warn("换源", "Qobuz 搜索失败")
+            return nil
+        }
+        AppLog.log("换源", "Qobuz 搜到 \(results.count) 首,挑最像的")
         var best: (item: QSearchTrackItem, score: Int)?
         for item in results {
             let titleScore = Self.nameScore(item.title ?? "", title)
@@ -1488,7 +1521,11 @@ final class QobuzDownloader: ObservableObject {
         }
         // 歌名至少要像(>=2),总分过线才算找到
         guard let best, Self.nameScore(best.item.title ?? "", title) >= 2,
-              best.score >= 5 else { return nil }
+              best.score >= 5 else {
+            AppLog.warn("换源", "Qobuz 最像的「\(best?.item.title ?? "?")」分数不够(best=\(best?.score ?? -1)),不乱播")
+            return nil
+        }
+        AppLog.log("换源", "Qobuz 匹配上「\(best.item.title ?? "")」id=\(best.item.id)(score=\(best.score))")
         return best.item
     }
 
@@ -1703,6 +1740,7 @@ final class QobuzDownloader: ObservableObject {
         var url: String? = nil
         var fid = "27"
         // 默认 FLAC 24/192 最高档,拿不到就往下降:27->7->6->5
+        AppLog.log("Qobuz", "下载取地址「\(title)」track=\(track.id)")
         for f in ["27", "7", "6", "5"] {
             do {
                 if let u = try await QobuzAPI.fileURL(
@@ -1710,13 +1748,17 @@ final class QobuzDownloader: ObservableObject {
                     appId: appId, secret: appSecret, token: token), !u.isEmpty {
                     url = u
                     fid = f
+                    AppLog.log("Qobuz", "下载档位 format_id=\(f) 拿到地址")
                     break
                 }
+                AppLog.warn("Qobuz", "下载 format_id=\(f) 没给 URL,降档")
             } catch {
+                AppLog.warn("Qobuz", "下载 format_id=\(f) 失败:\(error.localizedDescription),降档")
                 continue
             }
         }
         guard let urlString = url, let fileURL = URL(string: urlString) else {
+            AppLog.error("Qobuz", "下载四档全拿不到地址「\(title)」")
             throw QobuzError.noDownloadURL
         }
         let ext = fid == "5" ? "mp3" : "flac"
@@ -1724,6 +1766,7 @@ final class QobuzDownloader: ObservableObject {
             + " - " + clean(title) + "." + ext
         let dest = folder.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: dest.path) {
+            AppLog.log("Qobuz", "文件已存在跳过下载 \(dest.lastPathComponent)")
             // 文件早就在了:跳过下载,顺手把歌词补上
             await attachLyrics(trackId: track.id, audioURL: dest, formatId: fid, token: token)
             return dest
@@ -1737,11 +1780,14 @@ final class QobuzDownloader: ObservableObject {
         var lastError: Error? = nil
         for attempt in 1...3 {
             do {
+                AppLog.log("Qobuz", "下载尝试 \(attempt)/3 \(dest.lastPathComponent) 断点续传=\(resumeData != nil ? "是" : "否") \(AppLog.url(currentURL))")
                 try await downloadFile(from: currentURL, resumeData: resumeData,
                                        to: dest, itemId: itemId)
+                AppLog.log("Qobuz", "下载完成 \(dest.lastPathComponent)")
                 await attachLyrics(trackId: track.id, audioURL: dest, formatId: fid, token: token)
                 return dest
             } catch {
+                AppLog.warn("Qobuz", "下载尝试 \(attempt)/3 失败:\(error.localizedDescription)")
                 lastError = error
                 resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
                 if resumeData == nil {
@@ -1813,11 +1859,20 @@ final class QobuzDownloader: ObservableObject {
     // 立刻搬走,回调一返回系统就会把它删掉。continuation 只 resume 一次,
     // 靠 QDownloadDelegate 的 didResume 守卫。
     private func downloadFile(from url: URL, resumeData: Data?, to dest: URL, itemId: UUID) async throws {
+        AppLog.log("Qobuz", "GET \(AppLog.url(url)) -> \(dest.lastPathComponent)")
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let delegate = QDownloadDelegate()
             let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
             activeSession = session
+            var lastMilestone = 0 // 进度里程碑 25/50/75/90,只记一次
             delegate.onProgress = { [weak self] written, expected, speed in
+                if expected > 0 {
+                    let pct = Int(Double(written) / Double(expected) * 100)
+                    for mark in [25, 50, 75, 90] where pct >= mark && mark > lastMilestone {
+                        lastMilestone = mark
+                        AppLog.log("Qobuz", "\(dest.lastPathComponent) 进度 \(mark)%(\(written)/\(expected)B)")
+                    }
+                }
                 Task { @MainActor in
                     guard let self = self else { return }
                     let frac = expected > 0 ? Double(written) / Double(expected) : 0
@@ -1832,6 +1887,9 @@ final class QobuzDownloader: ObservableObject {
                 }
             }
             delegate.onFinish = { [weak self] location in
+                let size = (try? FileManager.default.attributesOfItem(
+                    atPath: location.path)[.size] as? NSNumber)?.int64Value ?? 0
+                AppLog.log("Qobuz", "下完 \(dest.lastPathComponent)(\(size)B)")
                 do {
                     try FileManager.default.moveItem(at: location, to: dest)
                     Task { @MainActor in
@@ -1848,6 +1906,7 @@ final class QobuzDownloader: ObservableObject {
                 }
             }
             delegate.onError = { [weak self] error in
+                AppLog.error("Qobuz", "下载出错 \(dest.lastPathComponent):\(error.localizedDescription)")
                 Task { @MainActor in
                     self?.activeSession = nil
                     self?.currentTask = nil
