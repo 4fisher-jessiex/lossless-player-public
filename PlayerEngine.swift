@@ -509,7 +509,7 @@ final class PlayerEngine: NSObject, ObservableObject {
                     .map(\.label)
                     .joined(separator: "、")
                 errorMessage = "「\(track.title)」在\(tried.isEmpty ? track.effectiveSource.label : tried)"
-                    + "上都没找到能播的(私人服务器和 Qobuz 都没有,或网络问题)。"
+                    + "上都没找到能播的(各音源都没有、没填凭证,或网络问题)。"
             } else {
                 errorMessage = "「\(track.title)」的格式（\(track.url.pathExtension.uppercased())）iPhone 系统解不了，播不了。可以先转成 FLAC 再导入。"
             }
@@ -518,12 +518,13 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     // MARK: 云端边下边播 + 换源兜底链
     //
-    // 在线音源只剩私人服务器和 Qobuz,先后按音源优先级
-    // 设置(默认私人服务器优先)。任一家播不了时去另一家
-    // 搜同名同歌手匹配播放(换到私人服务器时按歌名歌手
-    // 在服务器搜索,没有就跳过);两家都试完才报错提示跳
-    // 下一首。榜单待匹配曲目也按优先级顺序匹配。界面
-    // 同步显示「XX播不了,正在换 YY…」(fallbackStatus)。
+    // 在线音源:私人服务器/Qobuz 按音源优先级设置排,其后
+    // Tidal、Deezer。任一家播不了时按兜底链去下一家搜
+    // 同名同歌手匹配播放(没配置/没填凭证的家直接跳过);
+    // 都试完才报错提示跳下一首。榜单待匹配曲目先按优先级
+    // 匹配私人服务器/Qobuz,没匹配上再走兜底链的
+    // Tidal/Deezer。界面同步显示「XX播不了,正在换 YY…」
+    // (fallbackStatus)。Deezer 无直链,下完解密播本地。
 
     private func startCloudTrack(_ track: Track, generation gen: Int) {
         attemptCounter += 1
@@ -607,7 +608,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             }
             // 榜单歌还没有 Qobuz id:私人服务器优先时这时才去
             // Qobuz 搜同名同歌手匹配;Qobuz 优先时前面已试过,
-            // 两家都没有,报错跳下一首。
+            // 私人/Qobuz 都没有:走兜底链试 Tidal/Deezer。
             if track.qobuzId == nil {
                 if self.triedSources.contains(.qobuz) {
                     self.handleSourceFailure(track, generation: gen, attempt: attempt)
@@ -616,7 +617,7 @@ final class PlayerEngine: NSObject, ObservableObject {
                 self.triedSources.insert(.qobuz)
                 guard let matchedTrack = await self.matchOnQobuz(track) else {
                     guard self.generation == gen else { return }
-                    // Qobuz 也没匹配上:两家都试过了,报错跳下一首
+                    // Qobuz 也没匹配上:走兜底链试 Tidal/Deezer
                     self.handleSourceFailure(track, generation: gen, attempt: attempt)
                     return
                 }
@@ -701,8 +702,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         return track
     }
 
-    /// 私人服务器边下边播:和 Qobuz 同一套三模式逻辑。
-    /// 本音源播不了时走兜底链,依次去其他家找同名歌。
+    /// 多音源(私人服务器/Tidal/Deezer)边下边播:和 Qobuz
+    /// 同一套三模式逻辑。Deezer 拿不到流地址,等下载解密
+    /// 完切本地。本音源播不了时走兜底链找同名歌。
     private func startMultiTrack(_ track: Track, generation gen: Int, attempt: Int) {
         guard let multi else {
             handleSourceFailure(track, generation: gen, attempt: attempt)
@@ -769,9 +771,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         currentTrack = track
     }
 
-    /// 本音源播不了:按兜底链(音源优先级顺序)去没试过的
-    /// 那家找同名同歌手,找到就换过去播;两家都试完才报错
-    /// 跳下一首。同一 attempt 的多个失败信号只处理一次。
+    /// 本音源播不了:按兜底链去没试过的家找同名同歌手,
+    /// 找到就换过去播;都试完才报错跳下一首。
+    /// 同一 attempt 的多个失败信号只处理一次。
     private func handleSourceFailure(_ track: Track, generation gen: Int,
                                      attempt: Int) {
         guard generation == gen, attemptCounter == attempt,
@@ -785,7 +787,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         cacheProgress = nil
         teardownStream()
 
-        let failedLabel = track.effectiveSource.label
+        // 榜单待匹配曲目 effectiveSource 是 .local,文案别说「本地播不了」
+        let failedLabel = track.effectiveSource == .local
+            ? "前面音源" : track.effectiveSource.label
         let remaining = TrackSource.fallbackOrder
             .filter { !triedSources.contains($0) }
         guard !remaining.isEmpty else {
