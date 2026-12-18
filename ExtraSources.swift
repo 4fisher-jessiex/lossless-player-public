@@ -1766,8 +1766,12 @@ final class DeezerStreamDecryptor: @unchecked Sendable {
     private var buffer = Data()
     private var chunkIndex = 0
 
-    init(trackId: String) {
+    /// startChunkIndex:Range 分段并行下载时,本段在整文件里
+    /// 的起始 2048 块序号(段偏移/2048),条纹解密按它判断
+    /// 哪块加密;单连接从头下传 0
+    init(trackId: String, startChunkIndex: Int = 0) {
         cipher = Blowfish(key: Blowfish.deezerKey(trackId: trackId))
+        chunkIndex = startChunkIndex
     }
 
     /// 喂一段下载数据,返回可写盘的明文(可能为空,等攒满一块)
