@@ -54,10 +54,18 @@ final class ProgressiveResourceLoader: NSObject,
             loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
         if let info = loadingRequest.contentInformationRequest {
             info.contentType = feed.contentType
-            info.isByteRangeAccessSupported = true
-            info.contentLength = feed.isFinished
-                ? feed.writtenBytes
-                : max(feed.estimatedBytes, feed.writtenBytes)
+            if feed.isFinished {
+                info.isByteRangeAccessSupported = true
+                info.contentLength = feed.writtenBytes
+            } else {
+                // 没下完别报估算全长+随机访问:估算比实际大时
+                // AVPlayer 会把已喂数据全扫描消费、等尾部建索引,
+                // 一直不出声(实机 Tidal 25% 还 0:00)。报未知
+                // 长度+顺序读,按直播流边喂边解码;seek 请求
+                // loader 仍按 offset 喂,不受影响。
+                info.isByteRangeAccessSupported = false
+                info.contentLength = 0
+            }
         }
         lock.withLock {
             pending.append(loadingRequest)
@@ -94,20 +102,24 @@ final class ProgressiveResourceLoader: NSObject,
                 continue
             }
             let offset = dataRequest.currentOffset
-            let wanted = dataRequest.requestedLength
-                - Int(offset - dataRequest.requestedOffset)
-            if wanted <= 0 {
+            let consumed = Int(offset - dataRequest.requestedOffset)
+            let wanted = dataRequest.requestedLength > consumed
+                ? dataRequest.requestedLength - consumed : 0
+            if wanted <= 0, dataRequest.requestedLength > 0 {
                 finish(request, error: false)
                 continue
             }
-            if let data = feed.read(offset: offset, length: wanted),
+            // 未知长度时 requestedLength 可能为 0/超大:按块喂,
+            // 不 finish,增量 respond 等下次写盘继续
+            let chunk = wanted > 0 ? wanted : 1_048_576
+            if let data = feed.read(offset: offset, length: chunk),
                !data.isEmpty {
                 if servedBytes == 0 {
                     AppLog.log("AVPlayer", "边播 loader 首喂 \(data.count)B offset=\(offset)")
                 }
                 servedBytes += Int64(data.count)
                 dataRequest.respond(with: data)
-                if data.count >= wanted {
+                if wanted > 0, data.count >= wanted {
                     finish(request, error: false)
                 }
                 // 没喂满:留着等下次写盘通知继续喂
