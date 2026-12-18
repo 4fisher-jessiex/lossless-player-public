@@ -660,8 +660,7 @@ struct ArtistPageView: View {
 
     private func hotTrackRow(rank: Int, track: Track,
                              onTap: @escaping () -> Void) -> some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
+        HStack(spacing: 12) {
                 Text("\(rank)")
                     .font(.subheadline.bold().monospacedDigit())
                     .foregroundStyle(rank <= 3
@@ -686,11 +685,11 @@ struct ArtistPageView: View {
                     EqualizerBars(isPlaying: player.isPlaying)
                 }
                 SourceBadge(source: track.effectiveSource)
+                TrackActionsView(track: track)
             }
             .padding(.vertical, 3)
             .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+            .onTapGesture { onTap() }
     }
 
     private func playHot(from index: Int) {
