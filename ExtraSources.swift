@@ -594,6 +594,55 @@ enum TidalService {
         return []
     }
 
+    /// 中文歌单:官方推荐多英文,按华语关键词搜
+    /// /search/playlists,筛掉无关英文单,中文标题排前面。
+    /// 没登录返回空,板块不显示。
+    static func chinesePlaylists() async -> [Playlist] {
+        guard let creds = await credentials(), creds.isValid else {
+            AppLog.log("Tidal", "中文歌单跳过:没登录")
+            return []
+        }
+        let batches = await withTaskGroup(
+            of: (Int, [Playlist]).self
+        ) { group in
+            for (index, keyword) in
+                ChinesePlaylist.keywords.enumerated() {
+                group.addTask {
+                    guard let (status, data) = await get(
+                        path: "/search/playlists",
+                        query: ["query": keyword,
+                                "countryCode": creds.countryCode,
+                                "limit": "20", "offset": "0"],
+                        token: creds.accessToken),
+                        status == 200,
+                        let dict = ExtraJSON.dict(data) else {
+                        return (index, [])
+                    }
+                    var playlists: [Playlist] = []
+                    var seen: Set<String> = []
+                    collectPlaylists(dict, into: &playlists,
+                                     seen: &seen)
+                    return (index, playlists)
+                }
+            }
+            var collected: [(Int, [Playlist])] = []
+            for await pair in group { collected.append(pair) }
+            return collected.sorted { $0.0 < $1.0 }
+        }
+        var seen: Set<String> = []
+        let merged = batches.flatMap { $0.1 }.filter {
+            seen.insert($0.id).inserted
+                && ChinesePlaylist.matches($0.title, $0.subtitle)
+        }
+        let sorted = merged.enumerated().sorted {
+            let a = ChinesePlaylist.score($0.element.title)
+            let b = ChinesePlaylist.score($1.element.title)
+            return a == b ? $0.offset < $1.offset : a < b
+        }.map { $0.element }
+        AppLog.log("Tidal", "中文歌单搜到 \(sorted.count) 张")
+        return Array(sorted.prefix(20))
+    }
+
     /// 官方歌单曲目:playlists/{uuid}/items,items[].item 是曲目
     static func playlistTracks(uuid: String) async -> [SourceTrack] {
         guard let creds = await credentials(), creds.isValid else {
@@ -1188,6 +1237,66 @@ enum DeezerService {
         }
         AppLog.log("Deezer", "官方歌单返回 \(playlists.count) 张")
         return playlists
+    }
+
+    /// 中文歌单:官方榜单多英文,按华语关键词搜
+    /// 公开 /search/playlist,筛掉无关英文单,中文标题
+    /// 排前面。没填 ARL 也显示,点歌播放才需要 ARL。
+    static func chinesePlaylists() async -> [Playlist] {
+        let batches = await withTaskGroup(
+            of: (Int, [Playlist]).self
+        ) { group in
+            for (index, keyword) in
+                ChinesePlaylist.keywords.enumerated() {
+                group.addTask {
+                    guard let dict = await publicGET(
+                        "/search/playlist",
+                        query: ["q": keyword, "limit": "20"]),
+                        let items = dict["data"]
+                            as? [[String: Any]] else {
+                        return (index, [])
+                    }
+                    let playlists = items.compactMap {
+                        item -> Playlist? in
+                        guard let id = ExtraJSON.string(item["id"]),
+                              let title = ExtraJSON.string(
+                                item["title"]),
+                              ChinesePlaylist.matches(
+                                title,
+                                ExtraJSON.string(
+                                    item["description"])) else {
+                            return nil
+                        }
+                        let count = ExtraJSON.int(
+                            item["nb_tracks"]) ?? 0
+                        let cover = ExtraJSON.string(
+                            item["picture_medium"])
+                            ?? ExtraJSON.string(item["picture"])
+                        return Playlist(
+                            id: id, title: title,
+                            subtitle: count > 0 ? "\(count) 首"
+                                : "Deezer 中文歌单",
+                            coverURL: cover.flatMap {
+                                URL(string: $0) })
+                    }
+                    return (index, playlists)
+                }
+            }
+            var collected: [(Int, [Playlist])] = []
+            for await pair in group { collected.append(pair) }
+            return collected.sorted { $0.0 < $1.0 }
+        }
+        var seen: Set<String> = []
+        let merged = batches.flatMap { $0.1 }.filter {
+            seen.insert($0.id).inserted
+        }
+        let sorted = merged.enumerated().sorted {
+            let a = ChinesePlaylist.score($0.element.title)
+            let b = ChinesePlaylist.score($1.element.title)
+            return a == b ? $0.offset < $1.offset : a < b
+        }.map { $0.element }
+        AppLog.log("Deezer", "中文歌单搜到 \(sorted.count) 张")
+        return Array(sorted.prefix(20))
     }
 
     /// 官方歌单曲目 playlist/{id}/tracks
