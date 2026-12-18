@@ -22,8 +22,6 @@ targets:
       - MultiSource.swift
       - CoverCache.swift
       - Subsonic.swift
-      - QQMusicLogin.swift
-      - NetEaseLogin.swift
       - Secrets.generated.swift
       - LaunchScreen.storyboard
     info:
