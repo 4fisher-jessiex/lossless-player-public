@@ -756,7 +756,7 @@ struct TidalSettingsView: View {
             } header: {
                 Text("Tidal 账号")
             } footer: {
-                Text("填你自己 Tidal 账号的 access token,存钥匙串。token 会过期,过期了重新填。填好后首页搜索会多一个「Tidal」分区,能搜能播能下(FLAC 优先)。")
+                Text("填你自己 Tidal 账号的 access token,存钥匙串。也可以直接粘贴整段 oauth2/token 的 JSON 响应,会自动提取 access_token、user_id 和地区。token 会过期,过期了重新填。填好后首页搜索会多一个「Tidal」分区,能搜能播能下(FLAC 优先)。")
             }
             Section {
                 Button {
@@ -797,6 +797,13 @@ struct TidalSettingsView: View {
         .background(Theme.background)
         .navigationTitle("Tidal")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: token) { _, newValue in
+            // 粘贴整段 JSON 时立刻提取,输入框只留纯 token
+            if newValue.contains("access_token") {
+                normalizePastedToken()
+                status = "已从 JSON 提取 token,点保存或测试连接"
+            }
+        }
         .onAppear {
             if let creds = extra.tidal {
                 token = creds.accessToken
@@ -816,9 +823,41 @@ struct TidalSettingsView: View {
         }
     }
 
+    /// 归一化粘贴内容:整段 oauth2/token JSON 自动提取 access_token/user_id/地区;
+    /// "Bearer xxx" 去前缀。提取后回填输入框,保存的永远是纯 token。
+    @discardableResult
+    private func normalizePastedToken() -> String {
+        var raw = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.contains("access_token"),
+           let data = raw.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let extracted = obj["access_token"] as? String, !extracted.isEmpty {
+            raw = extracted
+            if let uid = obj["user_id"] as? NSNumber {
+                userId = uid.stringValue
+            } else if let uid = obj["user_id"] as? String, !uid.isEmpty {
+                userId = uid
+            }
+            let user = obj["user"] as? [String: Any]
+            if userId.isEmpty, let uid = user?["userId"] as? NSNumber {
+                userId = uid.stringValue
+            }
+            if let cc = (obj["countryCode"] as? String)
+                ?? (user?["countryCode"] as? String), !cc.isEmpty {
+                country = cc.uppercased()
+            }
+        }
+        if raw.lowercased().hasPrefix("bearer ") {
+            raw = String(raw.dropFirst(7))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        token = raw
+        return raw
+    }
+
     private func save() {
         let creds = TidalCredentials(
-            accessToken: token.trimmingCharacters(in: .whitespacesAndNewlines),
+            accessToken: normalizePastedToken(),
             userId: userId.trimmingCharacters(in: .whitespaces),
             countryCode: country.trimmingCharacters(in: .whitespaces)
                 .uppercased())
@@ -829,7 +868,7 @@ struct TidalSettingsView: View {
     private func test() {
         testing = true
         status = nil
-        let rawToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawToken = normalizePastedToken()
         Task {
             let result = await TidalService.validate(token: rawToken)
             await MainActor.run {
