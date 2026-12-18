@@ -523,7 +523,12 @@ enum TidalService {
                 format: quality.contains("FLAC") ? "FLAC" : "AAC",
                 sampleRateHz: quality.contains("Hi-Res") ? 96_000 : 44_100,
                 bitDepth: quality.contains("FLAC") ? 24 : nil,
-                bitrateKbps: quality.contains("FLAC") ? nil : 320))
+                bitrateKbps: quality.contains("FLAC") ? nil : 320),
+            artistId: (item["artist"] as? [String: Any])
+                .flatMap { ExtraJSON.string($0["id"]) }
+                ?? ((item["artists"] as? [[String: Any]])?.first
+                    .flatMap { ExtraJSON.string($0["id"]) }),
+            albumId: album.flatMap { ExtraJSON.string($0["id"]) })
     }
 
     /// 递归收集响应里的歌单对象(uuid/title/numberOfTracks/image),
@@ -641,6 +646,340 @@ enum TidalService {
         }.map { $0.element }
         AppLog.log("Tidal", "中文歌单搜到 \(sorted.count) 张")
         return Array(sorted.prefix(20))
+    }
+
+
+    // MARK: 歌手页 / 专辑栏 / 歌手栏
+
+    struct Artist: Identifiable {
+        let id: String
+        let name: String
+        let coverURL: URL?
+        let subtitle: String
+    }
+
+    struct Album: Identifiable {
+        let id: String
+        let title: String
+        let artist: String
+        let coverURL: URL?
+        let subtitle: String
+    }
+
+    private static func parseArtist(_ item: [String: Any]) -> Artist? {
+        guard let id = ExtraJSON.string(item["id"]),
+              let name = ExtraJSON.string(item["name"]) else { return nil }
+        return Artist(
+            id: id, name: name,
+            coverURL: coverURL(uuid: ExtraJSON.string(item["picture"]),
+                               size: 320),
+            subtitle: "Tidal 歌手")
+    }
+
+    private static func parseAlbum(_ item: [String: Any]) -> Album? {
+        guard let id = ExtraJSON.string(item["id"]),
+              let title = ExtraJSON.string(item["title"]) else { return nil }
+        let artist = (item["artist"] as? [String: Any])
+            .flatMap { ExtraJSON.string($0["name"]) }
+            ?? ((item["artists"] as? [[String: Any]])?.first
+                .flatMap { ExtraJSON.string($0["name"]) } ?? "")
+        let year = ExtraJSON.string(item["releaseDate"])
+            .map { String($0.prefix(4)) } ?? ""
+        let count = ExtraJSON.int(item["numberOfTracks"]) ?? 0
+        var parts: [String] = []
+        if !artist.isEmpty { parts.append(artist) }
+        if !year.isEmpty { parts.append(year) }
+        if count > 0 { parts.append("\(count) 首") }
+        return Album(
+            id: id, title: title, artist: artist,
+            coverURL: coverURL(uuid: ExtraJSON.string(item["cover"]),
+                               size: 750),
+            subtitle: parts.isEmpty ? "Tidal 专辑"
+                : parts.joined(separator: " · "))
+    }
+
+    private static func searchItems(_ path: String, query: String,
+                                    limit: Int = 20)
+        async -> [[String: Any]] {
+        guard let creds = await credentials(), creds.isValid,
+              let (status, data) = await get(
+                path: path,
+                query: ["query": query,
+                        "countryCode": creds.countryCode,
+                        "limit": String(limit), "offset": "0"],
+                token: creds.accessToken),
+              status == 200, let dict = ExtraJSON.dict(data),
+              let items = dict["items"] as? [[String: Any]] else {
+            return []
+        }
+        return items
+    }
+
+    static func searchArtists(query: String) async -> [Artist] {
+        let items = await searchItems("/search/artists", query: query)
+        let artists = items.compactMap { parseArtist($0) }
+        AppLog.log("Tidal", "搜歌手「\(query)」返回 \(artists.count) 位")
+        return artists
+    }
+
+    private static func resolveArtistId(name: String,
+                                        knownId: String?) async -> String? {
+        if let knownId, !knownId.isEmpty { return knownId }
+        let artists = await searchArtists(query: name)
+        let best = artists.max {
+            ArtistMatch.score($0.name, name)
+                < ArtistMatch.score($1.name, name)
+        }
+        guard let best, ArtistMatch.score(best.name, name) >= 2 else {
+            return nil
+        }
+        return best.id
+    }
+
+    /// 歌手热门歌曲:artists/{id}/toptracks,拿不到退回搜歌筛歌手
+    static func artistTopTracks(name: String,
+                                artistId: String?) async -> [SourceTrack] {
+        if let id = await resolveArtistId(name: name, knownId: artistId),
+           let creds = await credentials(), creds.isValid,
+           let (status, data) = await get(
+            path: "/artists/\(id)/toptracks",
+            query: ["countryCode": creds.countryCode,
+                    "limit": "20", "offset": "0"],
+            token: creds.accessToken),
+           status == 200, let dict = ExtraJSON.dict(data),
+           let items = dict["items"] as? [[String: Any]] {
+            let tracks = items.compactMap { parseTrack($0) }
+            if !tracks.isEmpty {
+                AppLog.log("Tidal", "歌手「\(name)」热门歌曲 \(tracks.count) 首")
+                return tracks
+            }
+        }
+        let searched = await search(query: name) ?? []
+        return Array(searched.filter {
+            ArtistMatch.score($0.artist, name) >= 2
+        }.prefix(20))
+    }
+
+    /// 歌手专辑:artists/{id}/albums,拿不到退回搜专辑筛歌手
+    static func artistAlbums(name: String,
+                             artistId: String?) async -> [Album] {
+        if let id = await resolveArtistId(name: name, knownId: artistId),
+           let creds = await credentials(), creds.isValid,
+           let (status, data) = await get(
+            path: "/artists/\(id)/albums",
+            query: ["countryCode": creds.countryCode,
+                    "limit": "50", "offset": "0"],
+            token: creds.accessToken),
+           status == 200, let dict = ExtraJSON.dict(data),
+           let items = dict["items"] as? [[String: Any]] {
+            let albums = items.compactMap { parseAlbum($0) }
+            if !albums.isEmpty {
+                AppLog.log("Tidal", "歌手「\(name)」专辑 \(albums.count) 张")
+                return albums
+            }
+        }
+        let items = await searchItems("/search/albums", query: name)
+        return Array(items.compactMap { parseAlbum($0) }.filter {
+            ArtistMatch.score($0.artist, name) >= 2
+        }.prefix(20))
+    }
+
+    /// 专辑曲目 albums/{id}/items
+    static func albumTracks(id: String) async -> [SourceTrack] {
+        guard let creds = await credentials(), creds.isValid else {
+            return []
+        }
+        for path in ["/albums/\(id)/items", "/albums/\(id)/tracks"] {
+            guard let (status, data) = await get(
+                path: path,
+                query: ["countryCode": creds.countryCode,
+                        "limit": "100", "offset": "0"],
+                token: creds.accessToken),
+                status == 200, let dict = ExtraJSON.dict(data),
+                let items = dict["items"] as? [[String: Any]] else {
+                continue
+            }
+            let tracks = items.compactMap { entry -> SourceTrack? in
+                if let inner = entry["item"] as? [String: Any] {
+                    return parseTrack(inner)
+                }
+                return parseTrack(entry)
+            }
+            if !tracks.isEmpty {
+                AppLog.log("Tidal", "专辑曲目返回 \(tracks.count) 首")
+                return tracks
+            }
+        }
+        return []
+    }
+
+    /// 相关歌单:按歌手名搜歌单,标题带歌手名的排前面
+    static func artistRelatedPlaylists(name: String) async -> [Playlist] {
+        let items = await searchItems("/search/playlists", query: name)
+        var playlists: [Playlist] = []
+        var seen: Set<String> = []
+        for item in items {
+            collectPlaylists(item, into: &playlists, seen: &seen)
+        }
+        let scored = playlists.map {
+            (item: $0, score: ArtistMatch.score($0.title, name))
+        }
+        let related = scored.filter { $0.score >= 1 }
+        let pool = related.isEmpty ? scored : related
+        let sorted = pool.enumerated().sorted {
+            $0.element.score == $1.element.score
+                ? $0.offset < $1.offset
+                : $0.element.score > $1.element.score
+        }.map { $0.element.item }
+        AppLog.log("Tidal", "歌手「\(name)」相关歌单 \(sorted.count) 张")
+        return Array(sorted.prefix(20))
+    }
+
+    /// 递归收集专辑对象(promotions/pages 形状不一)
+    private static func collectAlbums(_ value: Any,
+                                      into: inout [Album],
+                                      seen: inout Set<String>) {
+        if let dict = value as? [String: Any] {
+            if ExtraJSON.string(dict["uuid"]) == nil,
+               let album = parseAlbum(dict),
+               dict["cover"] != nil || dict["releaseDate"] != nil,
+               !seen.contains(album.id) {
+                seen.insert(album.id)
+                into.append(album)
+            }
+            if ExtraJSON.string(dict["type"]) == "ALBUM",
+               let id = ExtraJSON.string(dict["artifactId"]),
+               let title = ExtraJSON.string(dict["header"]),
+               !seen.contains(id) {
+                seen.insert(id)
+                into.append(Album(
+                    id: id, title: title, artist: "",
+                    coverURL: playlistCoverURL(dict),
+                    subtitle: ExtraJSON.string(dict["text"])
+                        ?? "Tidal 推荐专辑"))
+            }
+            for child in dict.values {
+                collectAlbums(child, into: &into, seen: &seen)
+            }
+        } else if let list = value as? [Any] {
+            for child in list {
+                collectAlbums(child, into: &into, seen: &seen)
+            }
+        }
+    }
+
+    private static func collectArtists(_ value: Any,
+                                       into: inout [Artist],
+                                       seen: inout Set<String>) {
+        if let dict = value as? [String: Any] {
+            if let artist = parseArtist(dict),
+               dict["picture"] != nil,
+               !seen.contains(artist.id) {
+                seen.insert(artist.id)
+                into.append(artist)
+            }
+            if ExtraJSON.string(dict["type"]) == "ARTIST",
+               let id = ExtraJSON.string(dict["artifactId"]),
+               let name = ExtraJSON.string(dict["header"]),
+               !seen.contains(id) {
+                seen.insert(id)
+                into.append(Artist(
+                    id: id, name: name,
+                    coverURL: playlistCoverURL(dict),
+                    subtitle: "Tidal 热门"))
+            }
+            for child in dict.values {
+                collectArtists(child, into: &into, seen: &seen)
+            }
+        } else if let list = value as? [Any] {
+            for child in list {
+                collectArtists(child, into: &into, seen: &seen)
+            }
+        }
+    }
+
+    private static func promotionDicts() async -> [[String: Any]] {
+        guard let creds = await credentials(), creds.isValid else {
+            return []
+        }
+        var dicts: [[String: Any]] = []
+        for (path, query) in [
+            ("/promotions", ["countryCode": creds.countryCode,
+                             "limit": "50", "offset": "0"]),
+            ("/pages/home", ["countryCode": creds.countryCode,
+                             "locale": "en_US", "deviceType": "BROWSER"]),
+        ] {
+            if let (status, data) = await get(
+                path: path, query: query, token: creds.accessToken),
+               status == 200, let dict = ExtraJSON.dict(data) {
+                dicts.append(dict)
+            }
+        }
+        return dicts
+    }
+
+    /// 推荐专辑:官方 promotions/home 里捞专辑;
+    /// 捞不到用官方歌单曲目的专辑去重兜底
+    static func featuredAlbums() async -> [Album] {
+        var albums: [Album] = []
+        var seen: Set<String> = []
+        for dict in await promotionDicts() {
+            collectAlbums(dict, into: &albums, seen: &seen)
+            if albums.count >= 20 { break }
+        }
+        if albums.isEmpty {
+            for playlist in await featuredPlaylists().prefix(3) {
+                for track in await playlistTracks(uuid: playlist.id) {
+                    guard let albumId = track.albumId,
+                          seen.insert(albumId).inserted else { continue }
+                    albums.append(Album(
+                        id: albumId, title: track.displayAlbum,
+                        artist: track.displayArtist,
+                        coverURL: track.coverURL,
+                        subtitle: "\(track.displayArtist) · Tidal 推荐"))
+                    if albums.count >= 20 { break }
+                }
+                if albums.count >= 20 { break }
+            }
+        }
+        AppLog.log("Tidal", "推荐专辑 \(albums.count) 张")
+        return Array(albums.prefix(20))
+    }
+
+    /// 热门歌手:官方 promotions/home 捞歌手;
+    /// 捞不到用官方歌单曲目的歌手去重兜底
+    static func hotArtists() async -> [ArtistCardItem] {
+        var artists: [Artist] = []
+        var seen: Set<String> = []
+        for dict in await promotionDicts() {
+            collectArtists(dict, into: &artists, seen: &seen)
+            if artists.count >= 20 { break }
+        }
+        if artists.isEmpty {
+            for playlist in await featuredPlaylists().prefix(3) {
+                for track in await playlistTracks(uuid: playlist.id) {
+                    let key = track.artistId
+                        ?? ArtistMatch.normalize(track.displayArtist)
+                    guard seen.insert(key).inserted else { continue }
+                    artists.append(Artist(
+                        id: track.artistId ?? key,
+                        name: track.displayArtist,
+                        coverURL: track.coverURL,
+                        subtitle: "Tidal 热门"))
+                    if artists.count >= 20 { break }
+                }
+                if artists.count >= 20 { break }
+            }
+        }
+        AppLog.log("Tidal", "热门歌手 \(artists.count) 位")
+        return artists.prefix(20).map {
+            ArtistCardItem(
+                id: "tidal-artist:\($0.id)", name: $0.name,
+                subtitle: "Tidal 热门", coverURL: $0.coverURL,
+                source: .tidal,
+                tidalArtistId: $0.id.allSatisfy { $0.isNumber }
+                    ? $0.id : nil)
+        }
     }
 
     /// 官方歌单曲目:playlists/{uuid}/items,items[].item 是曲目
@@ -1171,7 +1510,10 @@ enum DeezerService {
             duration: TimeInterval(ExtraJSON.int(item["duration"]) ?? 0),
             qualityLabel: "FLAC",
             formatInfo: AudioFormatInfo(
-                format: "FLAC", sampleRateHz: 44_100, bitDepth: 16))
+                format: "FLAC", sampleRateHz: 44_100, bitDepth: 16),
+            artistId: (item["artist"] as? [String: Any])
+                .flatMap { ExtraJSON.string($0["id"]) },
+            albumId: album.flatMap { ExtraJSON.string($0["id"]) })
     }
 
     private static func publicGET(_ path: String,
@@ -1297,6 +1639,191 @@ enum DeezerService {
         }.map { $0.element }
         AppLog.log("Deezer", "中文歌单搜到 \(sorted.count) 张")
         return Array(sorted.prefix(20))
+    }
+
+
+    // MARK: 歌手页 / 专辑栏 / 歌手栏(公开接口)
+
+    struct Artist: Identifiable {
+        let id: String
+        let name: String
+        let coverURL: URL?
+        let subtitle: String
+    }
+
+    struct Album: Identifiable {
+        let id: String
+        let title: String
+        let artist: String
+        let coverURL: URL?
+        let subtitle: String
+    }
+
+    private static func parseArtist(_ item: [String: Any]) -> Artist? {
+        guard let id = ExtraJSON.string(item["id"]),
+              let name = ExtraJSON.string(item["name"]) else { return nil }
+        let cover = ExtraJSON.string(item["picture_medium"])
+            ?? ExtraJSON.string(item["picture"])
+        let fans = ExtraJSON.int(item["nb_fan"]) ?? 0
+        return Artist(
+            id: id, name: name,
+            coverURL: cover.flatMap { URL(string: $0) },
+            subtitle: fans > 0 ? "\(fans) 粉丝" : "Deezer 歌手")
+    }
+
+    private static func parseAlbum(_ item: [String: Any]) -> Album? {
+        guard let id = ExtraJSON.string(item["id"]),
+              let title = ExtraJSON.string(item["title"]) else { return nil }
+        let artist = (item["artist"] as? [String: Any])
+            .flatMap { ExtraJSON.string($0["name"]) } ?? ""
+        let cover = ExtraJSON.string(item["cover_medium"])
+            ?? ExtraJSON.string(item["cover"])
+        let count = ExtraJSON.int(item["nb_tracks"]) ?? 0
+        let year = ExtraJSON.string(item["release_date"])
+            .map { String($0.prefix(4)) } ?? ""
+        var parts: [String] = []
+        if !artist.isEmpty { parts.append(artist) }
+        if !year.isEmpty { parts.append(year) }
+        if count > 0 { parts.append("\(count) 首") }
+        return Album(
+            id: id, title: title, artist: artist,
+            coverURL: cover.flatMap { URL(string: $0) },
+            subtitle: parts.isEmpty ? "Deezer 专辑"
+                : parts.joined(separator: " · "))
+    }
+
+    private static func publicItems(_ path: String,
+                                    query: [String: String] = [:])
+        async -> [[String: Any]] {
+        guard let dict = await publicGET(path, query: query),
+              let items = dict["data"] as? [[String: Any]] else {
+            return []
+        }
+        return items
+    }
+
+    static func searchArtists(query: String) async -> [Artist] {
+        let items = await publicItems(
+            "/search/artist", query: ["q": query, "limit": "20"])
+        let artists = items.compactMap { parseArtist($0) }
+        AppLog.log("Deezer", "搜歌手「\(query)」返回 \(artists.count) 位")
+        return artists
+    }
+
+    private static func resolveArtistId(name: String,
+                                        knownId: String?) async -> String? {
+        if let knownId, !knownId.isEmpty { return knownId }
+        let artists = await searchArtists(query: name)
+        let best = artists.max {
+            ArtistMatch.score($0.name, name)
+                < ArtistMatch.score($1.name, name)
+        }
+        guard let best, ArtistMatch.score(best.name, name) >= 2 else {
+            return nil
+        }
+        return best.id
+    }
+
+    /// 歌手热门歌曲 artist/{id}/top
+    static func artistTopTracks(name: String,
+                                artistId: String?) async -> [SourceTrack] {
+        if let id = await resolveArtistId(name: name, knownId: artistId) {
+            let items = await publicItems(
+                "/artist/\(id)/top", query: ["limit": "20"])
+            let tracks = items.compactMap { parseTrack($0) }
+            if !tracks.isEmpty {
+                AppLog.log("Deezer", "歌手「\(name)」热门歌曲 \(tracks.count) 首")
+                return tracks
+            }
+        }
+        let searched = await search(query: name) ?? []
+        return Array(searched.filter {
+            ArtistMatch.score($0.artist, name) >= 2
+        }.prefix(20))
+    }
+
+    /// 歌手专辑 artist/{id}/albums
+    static func artistAlbums(name: String,
+                             artistId: String?) async -> [Album] {
+        if let id = await resolveArtistId(name: name, knownId: artistId) {
+            let items = await publicItems(
+                "/artist/\(id)/albums", query: ["limit": "50"])
+            let albums = items.compactMap { parseAlbum($0) }
+            if !albums.isEmpty {
+                AppLog.log("Deezer", "歌手「\(name)」专辑 \(albums.count) 张")
+                return albums
+            }
+        }
+        let items = await publicItems(
+            "/search/album", query: ["q": name, "limit": "20"])
+        return Array(items.compactMap { parseAlbum($0) }.filter {
+            ArtistMatch.score($0.artist, name) >= 2
+        }.prefix(20))
+    }
+
+    /// 专辑曲目 album/{id}/tracks
+    static func albumTracks(id: String) async -> [SourceTrack] {
+        let items = await publicItems(
+            "/album/\(id)/tracks", query: ["limit": "100"])
+        let tracks = items.compactMap { parseTrack($0) }
+        AppLog.log("Deezer", "专辑曲目返回 \(tracks.count) 首")
+        return tracks
+    }
+
+    /// 相关歌单:按歌手名搜歌单,标题/描述带歌手名的排前面
+    static func artistRelatedPlaylists(name: String) async -> [Playlist] {
+        let items = await publicItems(
+            "/search/playlist", query: ["q": name, "limit": "20"])
+        let scored = items.compactMap { item -> (Playlist, Int)? in
+            guard let id = ExtraJSON.string(item["id"]),
+                  let title = ExtraJSON.string(item["title"]) else {
+                return nil
+            }
+            let count = ExtraJSON.int(item["nb_tracks"]) ?? 0
+            let cover = ExtraJSON.string(item["picture_medium"])
+                ?? ExtraJSON.string(item["picture"])
+            let playlist = Playlist(
+                id: id, title: title,
+                subtitle: count > 0 ? "\(count) 首" : "Deezer 歌单",
+                coverURL: cover.flatMap { URL(string: $0) })
+            let score = max(
+                ArtistMatch.score(title, name),
+                ArtistMatch.score(
+                    ExtraJSON.string(item["description"]) ?? "", name))
+            return (playlist, score)
+        }
+        let related = scored.filter { $0.1 >= 1 }
+        let pool = related.isEmpty ? scored : related
+        let sorted = pool.enumerated().sorted {
+            $0.element.1 == $1.element.1
+                ? $0.offset < $1.offset
+                : $0.element.1 > $1.element.1
+        }.map { $0.element.0 }
+        AppLog.log("Deezer", "歌手「\(name)」相关歌单 \(sorted.count) 张")
+        return Array(sorted.prefix(20))
+    }
+
+    /// 热门专辑 chart/0/albums
+    static func chartAlbums() async -> [Album] {
+        let items = await publicItems(
+            "/chart/0/albums", query: ["limit": "20"])
+        let albums = items.compactMap { parseAlbum($0) }
+        AppLog.log("Deezer", "热门专辑 \(albums.count) 张")
+        return albums
+    }
+
+    /// 热门歌手 chart/0/artists
+    static func hotArtists() async -> [ArtistCardItem] {
+        let items = await publicItems(
+            "/chart/0/artists", query: ["limit": "20"])
+        let artists = items.compactMap { parseArtist($0) }
+        AppLog.log("Deezer", "热门歌手 \(artists.count) 位")
+        return artists.map {
+            ArtistCardItem(
+                id: "deezer-artist:\($0.id)", name: $0.name,
+                subtitle: "Deezer 热门", coverURL: $0.coverURL,
+                source: .deezer, deezerArtistId: $0.id)
+        }
     }
 
     /// 官方歌单曲目 playlist/{id}/tracks
