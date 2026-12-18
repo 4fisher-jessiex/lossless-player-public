@@ -79,13 +79,13 @@ struct ContentView: View {
             .tag(0)
 
             NavigationStack {
-                AlbumListView()
+                AlbumBrowseView()
             }
             .tabItem { Label("专辑", systemImage: "square.stack") }
             .tag(1)
 
             NavigationStack {
-                ArtistListView()
+                ArtistBrowseView()
             }
             .tabItem { Label("歌手", systemImage: "person.crop.circle") }
             .tag(2)
@@ -747,6 +747,7 @@ struct SongListView: View {
 
     @ViewBuilder
     private var searchSections: some View {
+        artistCandidateSection
         // 本地
         sectionHeaderRow(title: "本地音乐", source: "\(filtered.count) 首",
                          sectionKey: "local", totalCount: filtered.count)
@@ -774,6 +775,67 @@ struct SongListView: View {
         }
         if extra.deezerConfigured {
             sourceSection(.deezer)
+        }
+    }
+
+
+    /// 搜索歌手入口:从本地/Qobuz/各音源结果里认出歌手名,
+    /// 点进歌手页看热门歌曲/专辑/相关歌单(四音源聚合)
+    private var artistCandidates: [ArtistCardItem] {
+        var scored: [(item: ArtistCardItem, score: Int)] = []
+        var seen: Set<String> = []
+        func add(name: String, subtitle: String, coverURL: URL?,
+                 source: TrackSource, localTracks: [Track] = [],
+                 qobuzId: String? = nil) {
+            let trimmed = name.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let score = ArtistMatch.score(trimmed, trimmedQuery)
+            guard score >= 1 else { return }
+            let key = ArtistMatch.normalize(trimmed)
+            guard seen.insert(key).inserted else { return }
+            scored.append((ArtistCardItem(
+                id: "search-artist:\(key)", name: qHans(trimmed),
+                subtitle: subtitle, coverURL: coverURL, source: source,
+                localTracks: localTracks, qobuzArtistId: qobuzId), score))
+        }
+        let localGrouped = Dictionary(
+            grouping: filtered, by: { $0.artist })
+        for (name, tracks) in localGrouped {
+            add(name: name, subtitle: "本地 \(tracks.count) 首",
+                coverURL: tracks.first?.coverURL, source: .local,
+                localTracks: tracks)
+        }
+        for item in qobuzResults {
+            add(name: item.performer?.name ?? "",
+                subtitle: "Qobuz 歌手",
+                coverURL: item.album?.image?.bestURL, source: .qobuz,
+                qobuzId: item.performer?.id)
+        }
+        for (source, results) in sourceResults {
+            for item in results {
+                add(name: item.artist,
+                    subtitle: "\(source.label)歌手",
+                    coverURL: item.coverURL, source: source)
+            }
+        }
+        return scored.sorted {
+            $0.score == $1.score
+                ? $0.item.name < $1.item.name
+                : $0.score > $1.score
+        }.prefix(6).map { $0.item }
+    }
+
+    @ViewBuilder
+    private var artistCandidateSection: some View {
+        let candidates = artistCandidates
+        if !candidates.isEmpty {
+            sectionHeaderRow(title: "歌手",
+                             source: "热门歌曲 · 专辑 · 相关歌单",
+                             sectionKey: "artists",
+                             totalCount: candidates.count)
+            ArtistCardRow(items: candidates)
+                .discoverRowStyle()
         }
     }
 
@@ -1431,7 +1493,7 @@ struct CoverView: View {
 
 // MARK: - 专辑(封面墙)/ 歌手
 
-struct AlbumListView: View {
+struct LocalAlbumListView: View {
     @EnvironmentObject var library: LibraryManager
 
     var albums: [(name: String, artist: String, tracks: [Track])] {
@@ -1480,7 +1542,7 @@ struct AlbumListView: View {
     }
 }
 
-struct ArtistListView: View {
+struct LocalArtistListView: View {
     @EnvironmentObject var library: LibraryManager
 
     var artists: [(name: String, tracks: [Track])] {
@@ -1493,7 +1555,8 @@ struct ArtistListView: View {
         List {
             ForEach(artists, id: \.name) { artist in
                 NavigationLink {
-                    TrackCollectionView(title: artist.name, tracks: artist.tracks)
+                    ArtistPageView(name: artist.name,
+                                   localTracks: artist.tracks)
                 } label: {
                     HStack(spacing: 12) {
                         ZStack {
