@@ -248,8 +248,70 @@ final class LibraryManager: ObservableObject {
             duration: duration.isFinite ? duration : 0,
             coverData: cover,
             embeddedLyrics: lyrics,
-            qualityText: quality
+            qualityText: quality,
+            formatInfo: Self.probeFormatInfo(url: url, duration: duration)
         )
+    }
+
+
+    /// 探本地文件格式信息(播放页显示):扩展名定格式,
+    /// FLAC 读 STREAMINFO 采样率/位深/声道,其余走
+    /// AVAsset 音轨格式描述 + estimatedDataRate;
+    /// 比特率拿不到就用文件大小/时长算。
+    nonisolated static func probeFormatInfo(
+        url: URL, duration: TimeInterval = 0) -> AudioFormatInfo? {
+        guard url.isFileURL else { return nil }
+        let ext = url.pathExtension.lowercased()
+        var info = AudioFormatInfo(format: ext.isEmpty ? nil : ext.uppercased())
+        if let size = (try? FileManager.default.attributesOfItem(
+            atPath: url.path)[.size] as? NSNumber)?.int64Value, size > 0 {
+            info.fileSizeBytes = size
+        }
+        if ext == "flac", let flac = FLACMetadata.parse(url: url) {
+            if flac.sampleRate > 0 { info.sampleRateHz = flac.sampleRate }
+            if flac.bitsPerSample > 0 { info.bitDepth = flac.bitsPerSample }
+            if flac.channels > 0 { info.channels = flac.channels }
+        }
+        let asset = AVURLAsset(url: url)
+        var assetDuration = duration
+        if assetDuration <= 0 {
+            let d = CMTimeGetSeconds(asset.duration)
+            if d.isFinite, d > 0 { assetDuration = d }
+        }
+        if let audioTrack = asset.tracks(withMediaType: .audio).first {
+            if audioTrack.estimatedDataRate > 0 {
+                info.bitrateKbps = Int(audioTrack.estimatedDataRate / 1000)
+            }
+            for desc in audioTrack.formatDescriptions {
+                let formatDesc = desc as! CMAudioFormatDescription
+                guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
+                    formatDesc)?.pointee else { continue }
+                if info.sampleRateHz == nil, asbd.mSampleRate > 0 {
+                    info.sampleRateHz = Int(asbd.mSampleRate)
+                }
+                if info.bitDepth == nil, asbd.mBitsPerChannel > 0 {
+                    info.bitDepth = Int(asbd.mBitsPerChannel)
+                }
+                if info.channels == nil, asbd.mChannelsPerFrame > 0 {
+                    info.channels = Int(asbd.mChannelsPerFrame)
+                }
+                // m4a 容器里实际编码:ALAC 显示 ALAC,AAC 显示 AAC
+                if ext == "m4a" || ext == "mp4" {
+                    switch asbd.mFormatID {
+                    case kAudioFormatAppleLossless: info.format = "ALAC"
+                    case kAudioFormatMPEG4AAC: info.format = "AAC"
+                    case kAudioFormatFLAC: info.format = "FLAC"
+                    default: break
+                    }
+                }
+                break
+            }
+        }
+        if info.bitrateKbps == nil, let size = info.fileSizeBytes,
+           assetDuration > 0 {
+            info.bitrateKbps = Int(Double(size) * 8 / assetDuration / 1000)
+        }
+        return info.displayLine == nil ? nil : info
     }
 
     /// 拆文件名:去掉开头的曲目号,剩下「歌手 - 歌名」两段则拆开
