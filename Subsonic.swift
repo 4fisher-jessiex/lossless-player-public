@@ -293,6 +293,24 @@ enum SubsonicService {
         return list.compactMap { album(from: $0, config: config) }
     }
 
+    /// 华语专辑:扫一批专辑(按名+最新),只留专辑名/
+    /// 歌手带汉字的,发现页中文板块用。没配置抛错,
+    /// 调用方静默隐藏。
+    static func chineseAlbums() async throws -> [Album] {
+        async let byName = albums(
+            type: "alphabeticalByName", size: 200)
+        async let newest = albums(type: "newest", size: 50)
+        let (nameList, newestList) = try await (byName, newest)
+        var seen: Set<String> = []
+        let merged = (newestList + nameList).filter {
+            seen.insert($0.id).inserted
+                && (ChinesePlaylist.containsCJK($0.name)
+                    || ChinesePlaylist.containsCJK($0.artist))
+        }
+        AppLog.log("私人服务器", "华语专辑筛出 \(merged.count) 张")
+        return Array(merged.prefix(20))
+    }
+
     static func artists() async throws -> [Artist] {
         guard let config = await currentConfig(), config.isValid else {
             throw SubsonicError.notConfigured
