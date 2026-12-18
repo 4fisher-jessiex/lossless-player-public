@@ -338,7 +338,7 @@ enum SubsonicService {
     // MARK: 播放地址 / 歌词
 
     /// stream 接口 format=raw:原始文件不转码(FLAC 原样)。
-    /// 返回 (地址, 音质文字, 扩展名),和 MultiSourceService.streamURL 同形状
+    /// 返回 (地址, 音质文字, 扩展名),由 MultiSourceService.streamInfo 包成直链
     static func streamURL(for track: Track) async throws -> (URL, String, String) {
         guard let config = await currentConfig(), config.isValid else {
             AppLog.warn("私人服务器", "取流跳过:没配置")
