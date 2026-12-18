@@ -963,6 +963,15 @@ final class MultiSourceStore: ObservableObject {
     private func downloadFile(from url: URL, to dest: URL, key: String,
                               estimatedBytes: Int64 = 0,
                               decryptTrackId: String? = nil) async throws {
+        // Deezer 先试 Range 分段并行(单连接慢);不支持
+        // Range/探不到总长时回退下面的单连接边下边解密
+        if let decryptTrackId,
+           try await downloadDeezerParallel(
+               from: url, to: dest, key: key,
+               estimatedBytes: estimatedBytes,
+               trackId: decryptTrackId) {
+            return
+        }
         AppLog.log("下载", "GET \(AppLog.url(url)) -> \(dest.lastPathComponent) 估算=\(estimatedBytes)B\(decryptTrackId != nil ? " 边下边解密" : "")")
         let part = dest.appendingPathExtension("part")
         let feed = makeFeed(key: key, partURL: part,
@@ -1014,6 +1023,170 @@ final class MultiSourceStore: ObservableObject {
             AppLog.error("下载", "下载出错 \(dest.lastPathComponent):\(error.localizedDescription)")
             throw error
         }
+    }
+
+    /// Deezer 单段:Range 拉取(复用 fetchSegment 的重试/取消),
+    /// 按起始块序号(偏移/2048)条纹解密,返回明文。static
+    /// 非隔离,TaskGroup 里多段真并发解密不挤主线程
+    private static func fetchDeezerPlain(
+        url: URL, range: (offset: Int64, length: Int64),
+        index: Int, total: Int, trackId: String,
+        session: URLSession) async throws -> Data {
+        let segment = HLSSegment(url: url, byteRange: range)
+        let cipher = try await fetchSegment(
+            segment, index: index, total: total,
+            label: "Deezer", session: session)
+        guard Int64(cipher.count) == range.length else {
+            // 回了整文件(200 不认 Range)或长度不对
+            throw MultiSourceError.unplayable(
+                "Deezer 分段长度不对(\(cipher.count)/\(range.length))")
+        }
+        let decryptor = DeezerStreamDecryptor(
+            trackId: trackId,
+            startChunkIndex: Int(range.offset / 2048))
+        var plain = decryptor.feed(cipher)
+        plain.append(decryptor.finish())
+        return plain
+    }
+
+    /// Deezer Range 分段并行下载解密:单连接下 FLAC 慢,改
+    /// 6-8 路 Range 并行(起播前 3 路盯前几段、过 5% 阈值
+    /// 放开 8 路,同 DASH/HLS)。段大小取 2048 整数倍,每段
+    /// 在子任务里按起始块序号(偏移/2048)条纹解密,按序写
+    /// .part 并更新 feed,5% 起播不变。HEAD 探不到总长或
+    /// 服务器不支持 Range 返回 false,调用方回退单连接;
+    /// 并行中途失败且还没起播也回退单连接重下,已起播则
+    /// 抛错(回退会截断正在喂播放器的 .part)。
+    /// 返回 true=已下完落 dest,false=需回退单连接。
+    private func downloadDeezerParallel(from url: URL, to dest: URL,
+                                        key: String,
+                                        estimatedBytes: Int64,
+                                        trackId: String) async throws -> Bool {
+        // HEAD 探总长 + 是否支持 Range
+        var head = URLRequest(url: url)
+        head.httpMethod = "HEAD"
+        head.timeoutInterval = 15
+        head.setValue(MultiSourceService.browserUA,
+                      forHTTPHeaderField: "User-Agent")
+        let total: Int64
+        do {
+            let (_, response) = try await URLSession.shared.data(for: head)
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            let acceptRanges = http?.value(forHTTPHeaderField: "Accept-Ranges") ?? ""
+            guard status == 200, response.expectedContentLength > 0,
+                  acceptRanges.lowercased().contains("bytes") else {
+                AppLog.log("Deezer", "HEAD 探 Range 不可用(HTTP \(status) 总长 \(response.expectedContentLength) Accept-Ranges=\(acceptRanges)),回退单连接")
+                return false
+            }
+            total = response.expectedContentLength
+        } catch {
+            if Task.isCancelled { throw error }
+            AppLog.log("Deezer", "HEAD 探 Range 失败(\(error.localizedDescription)),回退单连接")
+            return false
+        }
+        // 段大小:约总长/32,夹在 256KB-2MB,向上取 2048 整数倍
+        let rawSegment = min(max(total / 32, 262_144), 2_097_152)
+        let segmentSize = (rawSegment + 2047) / 2048 * 2048
+        var ranges: [(offset: Int64, length: Int64)] = []
+        var offset: Int64 = 0
+        while offset < total {
+            let length = min(segmentSize, total - offset)
+            ranges.append((offset, length))
+            offset += length
+        }
+        AppLog.log("Deezer", "Range 并行下载 \(dest.lastPathComponent) 总长 \(total)B 共 \(ranges.count) 段×\(segmentSize)B")
+
+        let part = dest.appendingPathExtension("part")
+        try? FileManager.default.removeItem(at: part)
+        guard FileManager.default.createFile(atPath: part.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: part) else {
+            throw MultiSourceError.unplayable("Deezer 临时文件创建失败")
+        }
+        let feed = makeFeed(key: key, partURL: part,
+                            estimatedBytes: total,
+                            ext: dest.pathExtension)
+        AppLog.log("下载", "Deezer 并行边下边播阈值 \(feed.readyThreshold)B(总长 \(total)B)")
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 900
+        config.httpMaximumConnectionsPerHost = 8
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        var downloaded: Int64 = 0
+        var written: Int64 = 0
+        var lastMilestone = 0
+        func noteProgress(completed: Int) {
+            let fraction = min(0.99, Double(downloaded) / Double(total))
+            fractions[key] = max(fractions[key] ?? 0, fraction)
+            let pct = Int(fraction * 100)
+            for mark in [25, 50, 75, 90]
+            where pct >= mark && mark > lastMilestone {
+                lastMilestone = mark
+                AppLog.log("下载", "Deezer \(dest.lastPathComponent) 进度 \(mark)%(已下\(downloaded)B 已写\(written)B 阈值\(feed.readyThreshold)B,\(completed)/\(ranges.count) 段)")
+            }
+        }
+        do {
+            var concurrency: Int { feed.isReady ? 8 : 3 }
+            var maxAhead: Int { feed.isReady ? 16 : 4 }
+            var buffer: [Int: Data] = [:]
+            var nextWrite = 0
+            var nextLaunch = 0
+            var inFlight = 0
+            var completed = 0
+            try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+                func launch() {
+                    while nextLaunch < ranges.count,
+                          nextLaunch < nextWrite + maxAhead,
+                          inFlight < concurrency {
+                        let index = nextLaunch
+                        let range = ranges[index]
+                        let count = ranges.count
+                        group.addTask {
+                            (index, try await Self.fetchDeezerPlain(
+                                url: url, range: range, index: index,
+                                total: count, trackId: trackId,
+                                session: session))
+                        }
+                        nextLaunch += 1
+                        inFlight += 1
+                    }
+                }
+                launch()
+                while let (index, plain) = try await group.next() {
+                    inFlight -= 1
+                    completed += 1
+                    downloaded += Int64(plain.count)
+                    buffer[index] = plain
+                    while let ready = buffer.removeValue(forKey: nextWrite) {
+                        try handle.write(contentsOf: ready)
+                        written += Int64(ready.count)
+                        nextWrite += 1
+                    }
+                    if feed.update(written: written) {
+                        AppLog.log("下载", "Deezer 已写 \(written)B 过起播阈值(约5%),通知边播")
+                    }
+                    noteProgress(completed: completed)
+                    launch()
+                }
+            }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: part)
+            if Task.isCancelled || feed.isReady {
+                feed.fail()
+                throw error
+            }
+            AppLog.warn("Deezer", "Range 并行失败(\(error.localizedDescription)),还没起播,回退单连接")
+            return false
+        }
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: part, to: dest)
+        feed.finish(destURL: dest, totalBytes: written)
+        AppLog.log("Deezer", "Range 并行下完 \(dest.lastPathComponent)(\(written)B)")
+        return true
     }
 
     // MARK: HLS 下载(Tidal EMU):解析 m3u8 拼 init+分段成 .m4a
