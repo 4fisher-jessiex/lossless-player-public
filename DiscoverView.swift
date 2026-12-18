@@ -4,7 +4,10 @@ import SwiftUI
 /// 私人服务器(最新入库/随机专辑)、Qobuz(新专辑/热门/
 /// 编辑精选)、Tidal(官方推荐歌单,没登录不显示)、
 /// Deezer(官方热门单曲榜+热门歌单,公开接口没填 ARL
-/// 也显示)。点歌走各自音源播放,不再有 QQ 榜单。
+/// 也显示)。官方推荐多英文,另加中文板块排在前面:
+/// 私人服务器华语专辑、Qobuz/Tidal/Deezer 中文歌单
+/// (华语关键词搜歌单筛出来的)。点歌走各自音源播放,
+/// 不再有 QQ 榜单。
 ///
 /// 性能:数据放 DiscoverModel,首页把每个板块标题、每首
 /// 榜单歌都拆成独立 List 行,逐行懒加载回收;横向卡片
@@ -19,6 +22,11 @@ final class DiscoverModel: ObservableObject {
     @Published var tidalPlaylists: [TidalService.Playlist] = []
     @Published var deezerChart: [SourceTrack] = []
     @Published var deezerPlaylists: [DeezerService.Playlist] = []
+    // 中文板块(排在英文官方推荐前面)
+    @Published var privateChinese: [SubsonicService.Album] = []
+    @Published var qobuzChinese: [QSearchPlaylistItem] = []
+    @Published var tidalChinese: [TidalService.Playlist] = []
+    @Published var deezerChinese: [DeezerService.Playlist] = []
     @Published var isLoading = false
     @Published var hasLoaded = false
     /// 正在刷新的板块(标题旁刷新按钮转圈/禁用)
@@ -28,6 +36,8 @@ final class DiscoverModel: ObservableObject {
         case privateNewest, privateRandom
         case qobuzNew, qobuzHot, qobuzEditor
         case tidal, deezerChart, deezerPlaylists
+        case privateChinese, qobuzChinese
+        case tidalChinese, deezerChinese
     }
 
     var allEmpty: Bool {
@@ -35,6 +45,8 @@ final class DiscoverModel: ObservableObject {
             && newAlbums.isEmpty && hotAlbums.isEmpty
             && editorPlaylists.isEmpty && tidalPlaylists.isEmpty
             && deezerChart.isEmpty && deezerPlaylists.isEmpty
+            && privateChinese.isEmpty && qobuzChinese.isEmpty
+            && tidalChinese.isEmpty && deezerChinese.isEmpty
     }
 
     /// 各板块并发加载,挂了的静默为空;哪个先回来哪个先上屏
@@ -105,6 +117,27 @@ final class DiscoverModel: ObservableObject {
             let value = await DeezerService.chartPlaylists()
             if !value.isEmpty || deezerPlaylists.isEmpty {
                 deezerPlaylists = value
+            }
+        case .privateChinese:
+            let value = (try? await SubsonicService
+                .chineseAlbums()) ?? []
+            if !value.isEmpty || privateChinese.isEmpty {
+                privateChinese = value
+            }
+        case .qobuzChinese:
+            let value = await qobuz.chinesePlaylists()
+            if !value.isEmpty || qobuzChinese.isEmpty {
+                qobuzChinese = value
+            }
+        case .tidalChinese:
+            let value = await TidalService.chinesePlaylists()
+            if !value.isEmpty || tidalChinese.isEmpty {
+                tidalChinese = value
+            }
+        case .deezerChinese:
+            let value = await DeezerService.chinesePlaylists()
+            if !value.isEmpty || deezerChinese.isEmpty {
+                deezerChinese = value
             }
         }
     }
