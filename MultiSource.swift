@@ -213,6 +213,8 @@ final class MultiSourceStore: ObservableObject {
     private var downloadedFiles: [String: String] = [:]
     private var cachedFiles: [String: String] = [:]
     private var fractions: [String: Double] = [:]
+    /// 每首歌最近一次失败的具体原因(哪一步失败),界面提示用
+    private(set) var lastFailure: [String: String] = [:]
     private var handlers: [String: [(URL?) -> Void]] = [:]
 
     private struct Job {
@@ -367,6 +369,7 @@ final class MultiSourceStore: ObservableObject {
             let job = pending.removeFirst()
             let key = job.track.id
             states[key] = .downloading
+            fractions[key] = max(fractions[key] ?? 0, 0.01) // 取流阶段也别显示 0%
             do {
                 let dest = try await download(job)
                 if !job.tempOnly {
@@ -380,12 +383,24 @@ final class MultiSourceStore: ObservableObject {
                 fireHandlers(key: key, url: dest)
             } catch {
                 states[key] = .failed
+                // 具体卡在哪一步记下来,别只给一句笼统失败
+                let reason: String
+                if let multiError = error as? MultiSourceError,
+                   case .unplayable(let message) = multiError {
+                    reason = message
+                } else if (error as? URLError)?.code == .timedOut
+                            || (error as? URLError)?.code == .cancelled {
+                    reason = "\(job.track.effectiveSource.label) 下载超时/停滞,已取消"
+                } else {
+                    reason = "\(job.track.effectiveSource.label) 下载失败:"
+                        + error.localizedDescription
+                }
+                lastFailure[key] = reason
                 let hadHandlers = handlers[key] != nil
                 fireHandlers(key: key, url: nil)
                 if !hadHandlers {
                     // 手动下载失败才弹提示;边听缓存失败由播放引擎处理
-                    errorMessage = "「\(job.track.title)」从\(job.track.effectiveSource.label)下不下来,"
-                        + "检查账号凭证、网络通不通。"
+                    errorMessage = "「\(job.track.title)」\(reason)"
                 }
             }
         }
@@ -405,20 +420,41 @@ final class MultiSourceStore: ObservableObject {
             : (job.cacheOnly ? cacheURL : musicURL)
         let name = "\(clean(job.track.artist)) - \(clean(job.track.title)).\(ext)"
         let dest = folder.appendingPathComponent(name)
+        // 已有同名文件但不是音频(上次失败留的加密残片/错误页):
+        // 删掉重下,别每次都卡在同一个坏文件上
+        if FileManager.default.fileExists(atPath: dest.path),
+           !Self.looksLikeAudio(dest) {
+            try? FileManager.default.removeItem(at: dest)
+        }
         if !FileManager.default.fileExists(atPath: dest.path) {
-            try await downloadFile(from: streamURL, to: dest, key: job.track.id)
+            try await downloadFile(from: streamURL, to: dest, key: job.track.id,
+                                   estimatedBytes: Self.estimatedBytes(
+                                       ext: ext, duration: job.track.duration))
             if needsDecrypt {
-                // Deezer 条纹加密:解密后才是能播的音频文件
+                // Deezer 条纹加密:解密后才是能播的音频文件。
+                // 纯 Swift 解密几十 MB 不能在主线程跑(界面会冻住、
+                // 进度不动像卡死),丢后台线程。
                 guard let trackId = job.track.sourceId else {
                     try? FileManager.default.removeItem(at: dest)
                     throw MultiSourceError.unplayable("Deezer 曲目缺 id")
                 }
-                try Blowfish.decryptDeezerFile(at: dest, trackId: trackId)
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try Blowfish.decryptDeezerFile(at: dest,
+                                                       trackId: trackId)
+                    }.value
+                } catch {
+                    try? FileManager.default.removeItem(at: dest)
+                    throw MultiSourceError.unplayable(
+                        "Deezer 解密失败:\(error.localizedDescription)")
+                }
             }
-            // 校验真是音频文件:防把 404 错误页存成歌
+            // 校验真是音频文件:防把 404 错误页/没解开的加密文件存成歌
             guard Self.looksLikeAudio(dest) else {
                 try? FileManager.default.removeItem(at: dest)
-                throw MultiSourceError.unplayable("下载到的不是音频")
+                throw MultiSourceError.unplayable(
+                    needsDecrypt ? "Deezer 解密后不是音频(ARL/账号权限问题?)"
+                                 : "下载到的不是音频")
             }
         }
         // 歌词顺手存同名 .lrc,拿不到静默
@@ -458,7 +494,16 @@ final class MultiSourceStore: ObservableObject {
     /// 带进度的单次下载(复用 Qobuz 的下载 delegate)。
     /// 防卡死:请求停滞 20 秒系统超时 + 看门狗——25 秒没收到
     /// 任何新字节就取消报错(走失败/换源),不再无限缓存 0%。
-    private func downloadFile(from url: URL, to dest: URL, key: String) async throws {
+    /// CDN 不给 Content-Length 时按时长估总大小,进度才不会一直 0%
+    private static func estimatedBytes(ext: String,
+                                       duration: TimeInterval) -> Int64 {
+        guard duration > 0 else { return 0 }
+        let bytesPerSecond: Double = ext == "flac" ? 112_500 : 40_000
+        return Int64(duration * bytesPerSecond)
+    }
+
+    private func downloadFile(from url: URL, to dest: URL, key: String,
+                              estimatedBytes: Int64 = 0) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let delegate = QDownloadDelegate()
             let config = URLSessionConfiguration.default
@@ -487,8 +532,16 @@ final class MultiSourceStore: ObservableObject {
                 }
                 lock.unlock()
                 Task { @MainActor in
-                    guard let self, expected > 0 else { return }
-                    self.fractions[key] = Double(written) / Double(expected)
+                    guard let self else { return }
+                    // expected<=0(CDN 没给总大小)时用估算值,
+                    // 封顶 99%,下完由上层置 100%
+                    let total = expected > 0 ? expected : estimatedBytes
+                    guard total > 0 else {
+                        self.fractions[key] = 0.01
+                        return
+                    }
+                    self.fractions[key] = min(
+                        0.99, Double(written) / Double(total))
                 }
             }
             delegate.onFinish = { [weak self] location in
