@@ -24,6 +24,11 @@ struct LosslessPlayerApp: App {
                 .environmentObject(multi)
                 .environmentObject(subsonic)
                 .environmentObject(extra)
+                .task {
+                    // 启动自动自检四音源账号状态(日志+设置页徽标)
+                    await AccountHealthStore.shared.checkAll(
+                        qobuz: qobuz, reason: "启动")
+                }
             // 不强制深色:跟随系统黑夜/白天模式
         }
     }
