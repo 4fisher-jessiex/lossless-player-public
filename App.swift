@@ -11,6 +11,10 @@ struct LosslessPlayerApp: App {
     // Tidal/Deezer 凭证单例:静态服务层也要读同一份
     @StateObject private var extra = ExtraSourceStore.shared
 
+    init() {
+        AppLog.log("App", "播放器启动")
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
