@@ -9,6 +9,7 @@ targets:
     sources:
       - App.swift
       - AppLog.swift
+      - AccountHealth.swift
       - Models.swift
       - FLACMetadata.swift
       - Lyrics.swift
