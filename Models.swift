@@ -37,34 +37,40 @@ enum SourcePriority: String, CaseIterable {
 }
 
 /// 音源:本地文件 / 私人服务器(Subsonic/Navidrome,自己的歌)/
-/// Qobuz(无损)。只保留这两家在线音源,先后顺序由
-/// SourcePriority 设置决定(默认私人服务器优先)。
-/// QQ 音乐只在发现页提供榜单列表,点歌按优先级去两家
-/// 匹配播放,不作音源。
+/// Qobuz / Tidal / Deezer(后三家无损,填自己账号凭证才出现)。
+/// 私人服务器与 Qobuz 的先后由 SourcePriority 设置决定
+/// (默认私人服务器优先),其后依次 Tidal、Deezer。
+/// QQ 音乐只在发现页提供榜单列表,点歌按兜底链匹配播放,
+/// 不作音源。Spotify 按 wf 要求不加。
 enum TrackSource: String, CaseIterable {
     case local
     case subsonic
     case qobuz
+    case tidal
+    case deezer
 
     var label: String {
         switch self {
         case .local: return "本地"
         case .subsonic: return "私人服务器"
         case .qobuz: return "Qobuz"
+        case .tidal: return "Tidal"
+        case .deezer: return "Deezer"
         }
     }
 
     /// 走边下边播管线(下载/缓存/纯流三模式、已下载标记、
-    /// 队列混排都复用 MultiSourceStore)的音源:私人服务器。
-    /// stream 接口拿原始文件,落点逻辑和 Qobuz 一致。
-    var isMultiSource: Bool { self == .subsonic }
+    /// 队列混排都复用 MultiSourceStore)的音源:私人服务器、
+    /// Tidal、Deezer。Deezer 文件是加密的,下完解密再播。
+    var isMultiSource: Bool {
+        self == .subsonic || self == .tidal || self == .deezer
+    }
 
-    /// 播不了时自动换源的顺序:按音源优先级设置排
-    /// (默认私人服务器第一、Qobuz 第二)。两家都没有就
-    /// 报错提示。换到私人服务器时按歌名歌手在服务器
-    /// 搜索匹配,没有就跳过。
+    /// 播不了时自动换源的顺序:私人服务器/Qobuz 按音源
+    /// 优先级设置排,其后 Tidal、Deezer。没填凭证的家
+    /// 搜索匹配会直接跳过。都试完才报错提示。
     static var fallbackOrder: [TrackSource] {
-        SourcePriority.current.orderedSources
+        SourcePriority.current.orderedSources + [.tidal, .deezer]
     }
 }
 
@@ -89,7 +95,7 @@ struct Track: Identifiable, Hashable {
     /// 音质信息,如 "FLAC 24bit/192kHz"、"私人服务器 · FLAC"
     var qualityText: String
     /// Qobuz 曲目 id;nil = 非 Qobuz 歌。榜单歌点播时先为 nil,
-    /// 播放前按音源优先级去两家搜同名同歌手匹配后填上
+    /// 播放前按兜底链搜同名同歌手匹配后填上
     var qobuzId: String? = nil
     /// 云端封面图地址(搜索结果/榜单带图时用,本地无封面数据时显示)
     var coverURL: URL? = nil
