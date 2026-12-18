@@ -1,17 +1,17 @@
 import Foundation
 import SwiftUI
 
-// MARK: - 私人服务器 / Tidal / Deezer 音源 + QQ 榜单请求
+// MARK: - 私人服务器 / Tidal / Deezer 音源
 //
 // 在线音源:私人服务器(Subsonic,自己的歌)与 Qobuz(见
 // QobuzService)按音源优先级排,其后 Tidal、Deezer(见
 // ExtraSources,填自己账号凭证才出现)。网易云/QQ/酷狗/咪咕
-// 已全部删除;QQ 音乐只在发现页保留榜单列表,点歌按兜底链
-// 匹配播放。Spotify 不加。
+// 已全部删除,发现页也只留这四家的官网歌单/推荐。
+// Spotify 不加。
 // 歌词/封面补全来源(LRCLIB/网易云/QQ 歌词接口,见
 // MetadataMatcher)不算音源,保留不动,但不再带任何登录 cookie。
 
-/// QQ 相关请求(发现页 QQ 榜单、QQ 歌词补全)统一机型:
+/// QQ 歌词补全请求统一机型:
 /// iPhone 16 Pro 写死,不读真机型号。全工程只定义这一处,
 /// 别在别处再拼 UA。
 enum QQDevice {
@@ -117,30 +117,6 @@ enum MultiSourceService {
     static let browserUA =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
         + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-
-    // MARK: 通用请求(QQ 榜单用)
-
-    static func fetchJSON(_ request: URLRequest) async -> [String: Any]? {
-        var request = request
-        request.timeoutInterval = 10
-        if request.value(forHTTPHeaderField: "User-Agent") == nil {
-            request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
-        }
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let object = try? JSONSerialization.jsonObject(with: data),
-              let dict = object as? [String: Any] else { return nil }
-        return dict
-    }
-
-    /// QQ 榜单专用 GET:机型写死 iPhone 16 Pro 的 UA,不带登录 cookie
-    static func qqRequest(_ urlString: String) -> URLRequest? {
-        guard let url = URL(string: urlString) else { return nil }
-        var request = URLRequest(url: url)
-        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-        request.setValue(QQDevice.userAgent, forHTTPHeaderField: "User-Agent")
-        return request
-    }
 
     // MARK: 搜索(失败返回 nil,界面静默隐藏该区)
 
@@ -250,6 +226,96 @@ enum MultiSourceService {
     }
 }
 
+/// 边缓存边播的喂数通道:DASH/HLS 分段按序拼进 .part 文件,
+/// 拼到阈值(约 5%)播放引擎就用 AVAssetResourceLoader 从这个
+/// 增长中的文件喂 AVPlayer,不用等整首拼完。下载侧每写一段
+/// 更新 writtenBytes 并通知;拼完 finished=true 且文件已改名
+/// 成 dest(内容不变,loader 继续读 dest),失败 failed=true。
+/// 线程安全:下载在 MainActor、loader 回调在任意队列。
+final class ProgressiveFeed: @unchecked Sendable {
+    /// 拼接中的 .part 文件;拼完改名后切到 dest
+    private(set) var fileURL: URL
+    let estimatedBytes: Int64
+    private let lock = NSLock()
+    private var _writtenBytes: Int64 = 0
+    private var _finished = false
+    private var _failed = false
+    private var _readyFired = false
+    private var observers: [() -> Void] = []
+
+    init(partURL: URL, estimatedBytes: Int64) {
+        self.fileURL = partURL
+        self.estimatedBytes = estimatedBytes
+    }
+
+    var writtenBytes: Int64 { lock.withLock { _writtenBytes } }
+    var isFinished: Bool { lock.withLock { _finished } }
+    var isFailed: Bool { lock.withLock { _failed } }
+
+    /// 起播阈值:约 5% 估算大小,下限 256KB(够 init+前几段
+    /// 解析出时长/解码),上限 2MB(大文件别等太久);
+    /// 估算未知时 1MB。
+    var readyThreshold: Int64 {
+        guard estimatedBytes > 0 else { return 1_048_576 }
+        return min(max(estimatedBytes / 20, 262_144), 2_097_152)
+    }
+    var isReady: Bool {
+        lock.withLock { _finished || _writtenBytes >= readyThreshold }
+    }
+
+    /// 订阅变化(写盘/完成/失败都通知);返回后自己读状态
+    func observe(_ handler: @escaping () -> Void) {
+        lock.withLock { observers.append(handler) }
+    }
+
+    private func notify() {
+        let list = lock.withLock { observers }
+        for handler in list { handler() }
+    }
+
+    /// 下载侧写盘后调用;首次过阈值返回 true(打日志用)
+    @discardableResult
+    func update(written: Int64) -> Bool {
+        var crossed = false
+        lock.withLock {
+            _writtenBytes = max(_writtenBytes, written)
+            if !_readyFired, _writtenBytes >= readyThreshold {
+                _readyFired = true
+                crossed = true
+            }
+        }
+        notify()
+        return crossed
+    }
+
+    func finish(destURL: URL, totalBytes: Int64) {
+        lock.withLock {
+            fileURL = destURL
+            _writtenBytes = max(_writtenBytes, totalBytes)
+            _finished = true
+        }
+        notify()
+    }
+
+    func fail() {
+        lock.withLock { _failed = true }
+        notify()
+    }
+
+    /// 读一段已拼好的数据;还没拼到返回 nil
+    func read(offset: Int64, length: Int) -> Data? {
+        let (url, written) = lock.withLock { (fileURL, _writtenBytes) }
+        guard offset < written, length > 0,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        try? handle.seek(toOffset: UInt64(offset))
+        let want = min(Int64(length), written - offset)
+        return try? handle.read(upToCount: Int(want))
+    }
+}
+
 // MARK: - 多音源下载/缓存 store(私人服务器 / Tidal / Deezer)
 //
 // 和 Qobuz 一样的边听三模式落点:下载进 Music 库 / 缓存进 Cache /
@@ -271,6 +337,9 @@ final class MultiSourceStore: ObservableObject {
     /// 每首歌最近一次失败的具体原因(哪一步失败),界面提示用
     private(set) var lastFailure: [String: String] = [:]
     private var handlers: [String: [(URL?) -> Void]] = [:]
+    /// 进行中的分段拼接喂数通道(DASH/HLS 边缓存边播)
+    private var feeds: [String: ProgressiveFeed] = [:]
+    private var progressiveHandlers: [String: [(ProgressiveFeed) -> Void]] = [:]
 
     private struct Job {
         let track: Track
@@ -375,6 +444,7 @@ final class MultiSourceStore: ObservableObject {
     /// 像 Deezer 一样下到临时目录拼完播,不进库不进索引
     func cacheTrack(_ track: Track, mode: StreamCacheMode, priority: Bool,
                     forceTemp: Bool = false,
+                    onProgressive: ((ProgressiveFeed) -> Void)? = nil,
                     completion: @escaping (URL?) -> Void) {
         let key = track.id
         if let local = localFileURL(key: key) {
@@ -382,9 +452,17 @@ final class MultiSourceStore: ObservableObject {
             completion(local)
             return
         }
+        if let onProgressive {
+            // 已在拼且过了起播阈值:立刻回调,不用等
+            if let feed = feeds[key], feed.isReady {
+                onProgressive(feed)
+            } else {
+                progressiveHandlers[key, default: []].append(onProgressive)
+            }
+        }
         if mode == .streamOnly {
-            // Deezer 需下完解密、Tidal DASH 需拼完才能播:
-            // 纯流模式下到临时目录
+            // Deezer 需下完解密、Tidal DASH 需拼分段:
+            // 纯流模式下到临时目录(边拼边播)
             guard track.effectiveSource == .deezer || forceTemp else { return }
             AppLog.log("下载", "\(track.effectiveSource.label) 纯流模式:下到临时目录处理「\(track.title)」")
             handlers[key, default: []].append(completion)
@@ -394,6 +472,24 @@ final class MultiSourceStore: ObservableObject {
         }
         handlers[key, default: []].append(completion)
         enqueue(Job(track: track, cacheOnly: mode == .cache), priority: priority)
+    }
+
+    /// 分段拼接建喂数通道;已过阈值立刻触发等着的回调
+    private func makeFeed(key: String, partURL: URL,
+                          estimatedBytes: Int64) -> ProgressiveFeed {
+        let feed = ProgressiveFeed(partURL: partURL,
+                                   estimatedBytes: estimatedBytes)
+        feeds[key] = feed
+        feed.observe { [weak self, weak feed] in
+            guard let feed, feed.isReady else { return }
+            Task { @MainActor in
+                guard let self,
+                      let list = self.progressiveHandlers.removeValue(
+                        forKey: key) else { return }
+                for handler in list { handler(feed) }
+            }
+        }
+        return feed
     }
 
     /// 手动点下载按钮:始终进音乐库
@@ -447,8 +543,12 @@ final class MultiSourceStore: ObservableObject {
                 if !job.cacheOnly {
                     downloadFinishedCount += 1
                 }
+                feeds.removeValue(forKey: key)
+                progressiveHandlers.removeValue(forKey: key)
                 fireHandlers(key: key, url: dest)
             } catch {
+                feeds.removeValue(forKey: key)?.fail()
+                progressiveHandlers.removeValue(forKey: key)
                 states[key] = .failed
                 // 具体卡在哪一步记下来,别只给一句笼统失败
                 let reason: String
@@ -866,6 +966,10 @@ final class MultiSourceStore: ObservableObject {
               let handle = try? FileHandle(forWritingTo: part) else {
             throw MultiSourceError.unplayable("\(label) 临时文件创建失败")
         }
+        // 边缓存边播:拼到约 5% 就通知播放引擎起播
+        let feed = makeFeed(key: key, partURL: part,
+                            estimatedBytes: estimatedBytes)
+        AppLog.log("下载", "\(label) 边拼边播阈值 \(feed.readyThreshold)B(估算 \(estimatedBytes)B)")
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 900
@@ -897,6 +1001,9 @@ final class MultiSourceStore: ObservableObject {
             try handle.write(contentsOf: initData)
             downloaded += Int64(initData.count)
             written += Int64(initData.count)
+            if feed.update(written: written) {
+                AppLog.log("下载", "\(label) 已拼 \(written)B 过起播阈值,通知边播")
+            }
             noteProgress(completed: 1)
 
             if segments.count > 1 {
@@ -936,6 +1043,9 @@ final class MultiSourceStore: ObservableObject {
                             written += Int64(ready.count)
                             nextWrite += 1
                         }
+                        if feed.update(written: written) {
+                            AppLog.log("下载", "\(label) 已拼 \(written)B 过起播阈值,通知边播")
+                        }
                         noteProgress(completed: completed)
                         while nextLaunch < segments.count,
                               nextLaunch < nextWrite + maxAhead,
@@ -957,11 +1067,13 @@ final class MultiSourceStore: ObservableObject {
             try handle.close()
         } catch {
             try? handle.close()
+            feed.fail()
             try? FileManager.default.removeItem(at: part)
             throw error
         }
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.moveItem(at: part, to: dest)
+        feed.finish(destURL: dest, totalBytes: written)
         AppLog.log("下载", "\(label) 拼接完成 \(dest.lastPathComponent)(\(written)B)")
     }
 
