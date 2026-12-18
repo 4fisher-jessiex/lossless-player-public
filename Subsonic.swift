@@ -134,6 +134,12 @@ final class SubsonicStore: ObservableObject {
         }
     }
 
+    /// 自检 ping 成功后更新服务器信息显示
+    func setServerInfo(_ info: String) {
+        serverInfo = info
+        UserDefaults.standard.set(info, forKey: "subsonic_server_info")
+    }
+
     func clear() {
         config = nil
         serverInfo = nil
