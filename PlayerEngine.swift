@@ -22,6 +22,99 @@ final class PlayerProgress: ObservableObject {
     @Published var isBuffering = false
 }
 
+/// 边缓存边播的资源加载器:AVPlayer 向自定义 scheme 要数据,
+/// 这里从增长中的拼接文件(.part)喂已拼好的字节;还没拼到的
+/// 请求先挂起,下载写盘通知后继续喂,播到未缓存处自然等待
+/// (timeControl=waiting),拼完后按真实总长收尾。
+/// 总长先报估算值(fMP4 时长在 init 段里,进度条不靠它),
+/// 拼完修正。seek 到未缓存处同样挂起等拼到。
+final class ProgressiveResourceLoader: NSObject,
+    AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    static let scheme = "progressive-cache"
+    private let feed: ProgressiveFeed
+    private let lock = NSLock()
+    private var pending: [AVAssetResourceLoadingRequest] = []
+
+    init(feed: ProgressiveFeed) {
+        self.feed = feed
+        super.init()
+        feed.observe { [weak self] in self?.servePending() }
+    }
+
+    var assetURL: URL {
+        URL(string: "\(Self.scheme)://track/audio.m4a")!
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource
+            loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
+        if let info = loadingRequest.contentInformationRequest {
+            info.contentType = "com.apple.m4a-audio"
+            info.isByteRangeAccessSupported = true
+            info.contentLength = feed.isFinished
+                ? feed.writtenBytes
+                : max(feed.estimatedBytes, feed.writtenBytes)
+        }
+        lock.withLock { pending.append(loadingRequest) }
+        servePending()
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest) {
+        lock.withLock {
+            pending.removeAll { $0 === loadingRequest }
+        }
+    }
+
+    private func servePending() {
+        let requests = lock.withLock { pending }
+        for request in requests {
+            if feed.isFailed {
+                finish(request, error: true)
+                continue
+            }
+            guard let dataRequest = request.dataRequest else {
+                finish(request, error: false)
+                continue
+            }
+            let offset = dataRequest.currentOffset
+            let wanted = dataRequest.requestedLength
+                - Int(offset - dataRequest.requestedOffset)
+            if wanted <= 0 {
+                finish(request, error: false)
+                continue
+            }
+            if let data = feed.read(offset: offset, length: wanted),
+               !data.isEmpty {
+                dataRequest.respond(with: data)
+                if data.count >= wanted {
+                    finish(request, error: false)
+                }
+                // 没喂满:留着等下次写盘通知继续喂
+            } else if feed.isFinished {
+                // 拼完了还没数据 = 请求超出文件尾,收尾
+                finish(request, error: false)
+            }
+            // 还没拼到:挂起等待
+        }
+    }
+
+    private func finish(_ request: AVAssetResourceLoadingRequest,
+                        error: Bool) {
+        lock.withLock { pending.removeAll { $0 === request } }
+        if error {
+            request.finishLoading(with: NSError(
+                domain: "ProgressiveCache", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "缓存拼接失败"]))
+        } else {
+            request.finishLoading()
+        }
+    }
+}
+
 @MainActor
 final class PlayerEngine: NSObject, ObservableObject {
     @Published var currentTrack: Track?
@@ -104,6 +197,10 @@ final class PlayerEngine: NSObject, ObservableObject {
     // 云端流播状态
     private var streamPlayer: AVPlayer?
     private var streamItem: AVPlayerItem?
+    /// 边缓存边播的资源加载器(强引用,asset 只弱引用 delegate)
+    private var progressiveLoader: ProgressiveResourceLoader?
+    /// 当前是否在边拼边播(DASH/HLS 拼到 5% 起播)
+    private var isProgressive = false
     private var streamStatusObservation: NSKeyValueObservation?
     private var streamTimeControlObservation: NSKeyValueObservation?
     private var streamEndObserver: NSObjectProtocol?
@@ -729,7 +826,18 @@ final class PlayerEngine: NSObject, ObservableObject {
         // 临时目录解密才能播(cacheTrack 内部处理落点),
         // 之前纯流模式直接跳过,Deezer 永远播不了。
         if streamMode != .streamOnly || track.effectiveSource == .deezer {
-            multi.cacheTrack(track, mode: streamMode, priority: true) { [weak self] localURL in
+            multi.cacheTrack(track, mode: streamMode, priority: true,
+                             onProgressive: { [weak self] feed in
+                Task { @MainActor in
+                    guard let self, self.generation == gen,
+                          self.attemptCounter == attempt,
+                          self.streamPlayer == nil, !self.cacheFailed
+                    else { return }
+                    AppLog.log("播放", "\(track.effectiveSource.label) 拼到 5%,边缓存边播")
+                    self.beginProgressive(feed: feed, generation: gen,
+                                          attempt: attempt)
+                }
+            }) { [weak self] localURL in
                 Task { @MainActor in
                     guard let self, self.generation == gen,
                           self.attemptCounter == attempt else { return }
@@ -758,10 +866,15 @@ final class PlayerEngine: NSObject, ObservableObject {
                 var updated = track
                 updated.qualityText = info.quality
                 self.updateQueueTrack(updated)
+                if self.isProgressive {
+                    // 已拼到 5% 边缓存边播,不再等整首/另起流播
+                    AppLog.log("播放", "已在边缓存边播,取流结果 kind=\(info.kind) 不重复起播")
+                    return
+                }
                 if info.kind == .dash {
-                    // DASH AVPlayer 播不了:等下载拼完切本地。
-                    // 纯流模式没启动缓存,补一个临时下载
-                    AppLog.log("播放", "\(track.effectiveSource.label) 是 DASH,等缓存拼完播本地")
+                    // DASH AVPlayer 播不了 MPD:拼到 5% 边播,
+                    // 没拼到先等;纯流模式没启动缓存,补临时下载
+                    AppLog.log("播放", "\(track.effectiveSource.label) 是 DASH,等拼到 5% 边播")
                     if self.cacheFailed {
                         // 缓存已先失败,别干等
                         self.handleSourceFailure(track, generation: gen,
@@ -773,7 +886,19 @@ final class PlayerEngine: NSObject, ObservableObject {
                     if self.streamMode == .streamOnly, !self.cacheFailed {
                         multi.cacheTrack(track, mode: self.streamMode,
                                          priority: true,
-                                         forceTemp: true) { [weak self] localURL in
+                                         forceTemp: true,
+                                         onProgressive: { [weak self] feed in
+                            Task { @MainActor in
+                                guard let self, self.generation == gen,
+                                      self.attemptCounter == attempt,
+                                      self.streamPlayer == nil,
+                                      !self.cacheFailed else { return }
+                                AppLog.log("播放", "DASH 纯流拼到 5%,边缓存边播")
+                                self.beginProgressive(
+                                    feed: feed, generation: gen,
+                                    attempt: attempt)
+                            }
+                        }) { [weak self] localURL in
                             Task { @MainActor in
                                 guard let self, self.generation == gen,
                                       self.attemptCounter == attempt
@@ -950,9 +1075,32 @@ final class PlayerEngine: NSObject, ObservableObject {
         return switched
     }
 
+    /// 边缓存边播:DASH/HLS 拼到约 5% 就从增长中的拼接文件
+    /// 起播,后台继续拼;播到未缓存处 loader 挂起请求等待。
+    /// 拼完缓存回调切本地续播(均衡器恢复),和直链流播同路。
+    private func beginProgressive(feed: ProgressiveFeed,
+                                  generation gen: Int, attempt: Int) {
+        guard streamPlayer == nil else { return }
+        AppLog.log("AVPlayer", "边缓存边播起播 已拼 \(feed.writtenBytes)B/估算 \(feed.estimatedBytes)B")
+        let loader = ProgressiveResourceLoader(feed: feed)
+        progressiveLoader = loader
+        isProgressive = true
+        let asset = AVURLAsset(url: loader.assetURL)
+        asset.resourceLoader.setDelegate(
+            loader, queue: DispatchQueue(label: "progressive-cache"))
+        waitingForCache = false
+        beginStreaming(item: AVPlayerItem(asset: asset),
+                       generation: gen, attempt: attempt)
+    }
+
     private func beginStreaming(url: URL, generation gen: Int, attempt: Int) {
         AppLog.log("AVPlayer", "开始流播 \(AppLog.url(url))")
-        let item = AVPlayerItem(url: url)
+        beginStreaming(item: AVPlayerItem(url: url),
+                       generation: gen, attempt: attempt)
+    }
+
+    private func beginStreaming(item: AVPlayerItem,
+                                generation gen: Int, attempt: Int) {
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
         streamPlayer = player
@@ -979,7 +1127,7 @@ final class PlayerEngine: NSObject, ObservableObject {
                 }
                 if item.status == .failed {
                     self.teardownStream()
-                    if self.streamMode == .streamOnly || self.cacheFailed {
+                    if (self.streamMode == .streamOnly && !self.isProgressive) || self.cacheFailed {
                         // 没缓存可等:走兜底链换下一家音源
                         if let track = self.currentTrack {
                             self.handleSourceFailure(track, generation: gen,
@@ -1067,6 +1215,8 @@ final class PlayerEngine: NSObject, ObservableObject {
         streamPlayer?.replaceCurrentItem(with: nil)
         streamPlayer = nil
         streamItem = nil
+        progressiveLoader = nil
+        isProgressive = false
         streamStartedAt = nil
         streamDidStartPlaying = false
     }
@@ -1151,7 +1301,7 @@ final class PlayerEngine: NSObject, ObservableObject {
                 // 纯流媒体或缓存已失败没得等,走兜底链换下一家
                 let timedOutTrack = currentTrack
                 teardownStream()
-                if streamMode == .streamOnly || cacheFailed {
+                if (streamMode == .streamOnly && !isProgressive) || cacheFailed {
                     if let timedOutTrack {
                         handleSourceFailure(timedOutTrack,
                                             generation: generation,
