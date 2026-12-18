@@ -1,5 +1,158 @@
 import Foundation
 import SwiftUI
+import WebKit
+import CryptoKit
+
+// MARK: - Tidal PKCE 登录(tidalapi 同款)
+//
+// 网页版 token 取流是 EMU SAMPLE-AES 加密 HLS,播不了;
+// PKCE 登录的 token 取流是 BTS 直链。参数与 EbbLabs/python-tidal
+// session.py 一致:authorize 在 login.tidal.com,redirect 是
+// tidal.com/android/login/auth,换 token/refresh 都 POST
+// auth.tidal.com/v1/oauth2/token(form 编码)。
+// client 凭证是 tidalapi 公开源码里的双层 base64,运行时解,
+// 不在日志/界面出现。
+
+enum TidalAuth {
+    static let redirectURI = "https://tidal.com/android/login/auth"
+    private static let tokenURL = "https://auth.tidal.com/v1/oauth2/token"
+
+    private static func decode(_ a: String, _ b: String) -> String {
+        guard let da = Data(base64Encoded: a),
+              let db = Data(base64Encoded: b),
+              let joined = Data(base64Encoded: da + db) else { return "" }
+        return String(data: joined, encoding: .utf8) ?? ""
+    }
+
+    static var clientId: String {
+        decode("TmtKRVUxSmtjRXM=", "NWFIRkZRbFJuVlE9PQ==")
+    }
+    private static var clientSecret: String {
+        decode("ZUdWMVVHMVpOMjVpY0ZvNVNVbGlURUZqVVQ=",
+               "a3pjMmhyWVRGV1RtaGxWVUZ4VGpaSlkzTjZhbFJIT0QwPQ==")
+    }
+
+    struct PKCE {
+        let verifier: String
+        let challenge: String
+        let uniqueKey: String
+    }
+
+    static func makePKCE() -> PKCE {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let verifier = base64URL(Data(bytes))
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        let challenge = base64URL(Data(digest))
+        var keyBytes = [UInt8](repeating: 0, count: 8)
+        _ = SecRandomCopyBytes(kSecRandomDefault, keyBytes.count, &keyBytes)
+        let uniqueKey = keyBytes.map { String(format: "%02x", $0) }.joined()
+        return PKCE(verifier: verifier, challenge: challenge,
+                    uniqueKey: uniqueKey)
+    }
+
+    private static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func authorizeURL(pkce: PKCE) -> URL? {
+        var comps = URLComponents(string: "https://login.tidal.com/authorize")
+        comps?.queryItems = [
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "lang", value: "EN"),
+            URLQueryItem(name: "appMode", value: "android"),
+            URLQueryItem(name: "client_unique_key", value: pkce.uniqueKey),
+            URLQueryItem(name: "code_challenge", value: pkce.challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "restrict_signup", value: "true"),
+        ]
+        return comps?.url
+    }
+
+    struct TokenResult {
+        let accessToken: String
+        let refreshToken: String
+        let expiresAt: TimeInterval
+        let userId: String
+        let countryCode: String
+    }
+
+    /// authorization_code 换 token(scope 与 tidalapi 一致)
+    static func exchange(code: String, pkce: PKCE) async -> TokenResult? {
+        AppLog.log("Tidal", "PKCE 换 token")
+        return await postToken(form: [
+            "code": code,
+            "client_id": clientId,
+            "grant_type": "authorization_code",
+            "redirect_uri": redirectURI,
+            "scope": "r_usr+w_usr+w_sub",
+            "code_verifier": pkce.verifier,
+            "client_unique_key": pkce.uniqueKey,
+        ])
+    }
+
+    /// refresh_token 续期(client_id+secret 与 tidalapi 一致)
+    static func refresh(refreshToken: String) async -> TokenResult? {
+        AppLog.log("Tidal", "refresh_token 续期")
+        return await postToken(form: [
+            "grant_type": "refresh_token",
+            "refresh_token": refreshToken,
+            "client_id": clientId,
+            "client_secret": clientSecret,
+        ])
+    }
+
+    private static func postToken(form: [String: String]) async -> TokenResult? {
+        guard let url = URL(string: tokenURL) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/x-www-form-urlencoded",
+                         forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = form
+            .map { "\(formEscape($0.key))=\(formEscape($0.value))" }
+            .joined(separator: "&").data(using: .utf8)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            AppLog.log("Tidal", "oauth2/token -> HTTP \(status)(\(data.count)B)")
+            guard status == 200, let dict = ExtraJSON.dict(data),
+                  let access = ExtraJSON.string(dict["access_token"]) else {
+                // 只记 error 字段名,不记响应体(可能含凭证)
+                let err = ExtraJSON.dict(data)
+                    .flatMap { ExtraJSON.string($0["error"]) } ?? "未知"
+                AppLog.error("Tidal", "换 token 失败:error=\(err)")
+                return nil
+            }
+            let expiresIn = ExtraJSON.int(dict["expires_in"]) ?? 14400
+            let user = dict["user"] as? [String: Any]
+            AppLog.log("Tidal", "换 token 成功,有效期 \(expiresIn)s")
+            return TokenResult(
+                accessToken: access,
+                refreshToken: ExtraJSON.string(dict["refresh_token"]) ?? "",
+                expiresAt: Date().timeIntervalSince1970 + TimeInterval(expiresIn),
+                userId: ExtraJSON.string(dict["user_id"])
+                    ?? user.flatMap { ExtraJSON.string($0["userId"]) } ?? "",
+                countryCode: ExtraJSON.string(dict["countryCode"])
+                    ?? user.flatMap { ExtraJSON.string($0["countryCode"]) } ?? "")
+        } catch {
+            AppLog.error("Tidal", "oauth2/token 网络失败:\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private static func formEscape(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+}
 
 // MARK: - Tidal / Deezer 音源(用户自己账号凭证,存钥匙串,不内置账号)
 //
@@ -17,7 +170,12 @@ import SwiftUI
 //   播放列表——之前把 m3u8 当音频文件下载,校验必失败。
 //   EMU/HLS 处理:流播把 m3u8 直接给 AVPlayer(HLS 原生
 //   支持);下载/缓存解析播放列表,init 段+分段依次拼接成
-//   .m4a(见 MultiSourceStore.downloadHLS)。
+//   .m4a(见 MultiSourceStore.downloadHLS)。但实机确认 EMU
+//   是 SAMPLE-AES 加密,AVPlayer 播不了、拼分段也拼不了——
+//   网页版 token 取流就是这种。所以加 tidalapi 同款 PKCE
+//   登录(login.tidal.com/authorize + android redirect),
+//   这种 token 取流是 BTS 直链;过期用 refresh_token 自动续。
+//   手动粘 token 入口保留(网页 token 只能搜、播不了)。
 //   DASH 分片 AVPlayer 播不了、单文件下载也拼不了;直链
 //   FLAC-in-MP4 容器 AVPlayer 同样解不了(实机缓存 0% 卡死),
 //   那种仍降档。所以优先 LOSSLESS,Hi-Res 次之。
@@ -81,7 +239,15 @@ struct TidalCredentials: Equatable {
     var accessToken: String
     var userId: String
     var countryCode: String
+    /// PKCE 登录才有;手动粘 token 为空,过期只能重新粘
+    var refreshToken: String = ""
+    /// access token 过期时刻(unix 秒),0 = 不知道(手动粘的)
+    var expiresAt: TimeInterval = 0
     var isValid: Bool { !accessToken.isEmpty && !countryCode.isEmpty }
+    var needsRefresh: Bool {
+        !refreshToken.isEmpty && expiresAt > 0
+            && Date().timeIntervalSince1970 > expiresAt - 120
+    }
 }
 
 @MainActor
@@ -99,7 +265,9 @@ final class ExtraSourceStore: ObservableObject {
             tidal = TidalCredentials(
                 accessToken: token,
                 userId: EKeychain.load("tidal_user_id") ?? "",
-                countryCode: EKeychain.load("tidal_country") ?? "US")
+                countryCode: EKeychain.load("tidal_country") ?? "US",
+                refreshToken: EKeychain.load("tidal_refresh") ?? "",
+                expiresAt: TimeInterval(EKeychain.load("tidal_expires") ?? "") ?? 0)
         }
         if let arl = EKeychain.load("deezer_arl"), !arl.isEmpty {
             deezerARL = arl
@@ -111,6 +279,9 @@ final class ExtraSourceStore: ObservableObject {
         EKeychain.save(creds.accessToken, for: "tidal_token")
         EKeychain.save(creds.userId, for: "tidal_user_id")
         EKeychain.save(creds.countryCode, for: "tidal_country")
+        EKeychain.save(creds.refreshToken, for: "tidal_refresh")
+        EKeychain.save(creds.expiresAt > 0 ? String(creds.expiresAt) : "",
+                       for: "tidal_expires")
     }
 
     func clearTidal() {
@@ -118,6 +289,8 @@ final class ExtraSourceStore: ObservableObject {
         EKeychain.delete("tidal_token")
         EKeychain.delete("tidal_user_id")
         EKeychain.delete("tidal_country")
+        EKeychain.delete("tidal_refresh")
+        EKeychain.delete("tidal_expires")
     }
 
     func saveDeezer(arl: String) {
@@ -166,7 +339,27 @@ enum TidalService {
     static let base = "https://api.tidal.com/v1"
 
     static func credentials() async -> TidalCredentials? {
-        await MainActor.run { ExtraSourceStore.shared.tidal }
+        let creds = await MainActor.run { ExtraSourceStore.shared.tidal }
+        guard let creds, creds.needsRefresh else { return creds }
+        // PKCE token 过期(或临期)自动 refresh,失败先用旧的试
+        guard let result = await TidalAuth.refresh(
+            refreshToken: creds.refreshToken) else {
+            AppLog.warn("Tidal", "自动续期失败,先用旧 token")
+            return creds
+        }
+        var renewed = creds
+        renewed.accessToken = result.accessToken
+        if !result.refreshToken.isEmpty {
+            renewed.refreshToken = result.refreshToken
+        }
+        renewed.expiresAt = result.expiresAt
+        if !result.userId.isEmpty { renewed.userId = result.userId }
+        if !result.countryCode.isEmpty {
+            renewed.countryCode = result.countryCode
+        }
+        await MainActor.run { ExtraSourceStore.shared.saveTidal(renewed) }
+        AppLog.log("Tidal", "自动续期成功")
+        return renewed
     }
 
     private static func get(path: String, query: [String: String],
@@ -957,9 +1150,28 @@ struct TidalSettingsView: View {
     @State private var status: String?
     @State private var testing = false
     @State private var showClearConfirm = false
+    @State private var showLogin = false
+    @State private var loggingIn = false
 
     var body: some View {
         List {
+            Section {
+                Button {
+                    showLogin = true
+                } label: {
+                    HStack {
+                        Label("登录 Tidal(推荐)", systemImage: "person.crop.circle")
+                            .foregroundStyle(Color(.label))
+                        Spacer()
+                        if loggingIn { ProgressView() }
+                    }
+                }
+                .disabled(loggingIn)
+            } header: {
+                Text("Tidal 登录")
+            } footer: {
+                Text("在 App 里登录你自己的 Tidal 账号,这种 token 取流是无损直链、能播能下,过期自动续期。网页版抠的 token 取流是加密的,只能搜、播不了。")
+            }
             Section {
                 SecureField("Access Token", text: $token)
                     .textInputAutocapitalization(.never)
@@ -1039,6 +1251,55 @@ struct TidalSettingsView: View {
             }
             Button("取消", role: .cancel) {}
         }
+        .sheet(isPresented: $showLogin) {
+            TidalLoginSheet { code, pkce in
+                showLogin = false
+                guard let code, let pkce else {
+                    status = "登录已取消"
+                    return
+                }
+                finishLogin(code: code, pkce: pkce)
+            }
+        }
+    }
+
+    private func finishLogin(code: String, pkce: TidalAuth.PKCE) {
+        loggingIn = true
+        status = "登录中,换 token…"
+        Task {
+            let result = await TidalAuth.exchange(code: code, pkce: pkce)
+            guard let result else {
+                await MainActor.run {
+                    loggingIn = false
+                    status = "登录失败:换 token 没成功,看日志"
+                }
+                return
+            }
+            // userId/地区响应里不全就用 /sessions 补
+            var uid = result.userId
+            var cc = result.countryCode
+            if uid.isEmpty || cc.isEmpty,
+               let session = await TidalService.validate(
+                   token: result.accessToken) {
+                if uid.isEmpty { uid = session.userId }
+                if cc.isEmpty { cc = session.countryCode }
+            }
+            await MainActor.run {
+                loggingIn = false
+                let creds = TidalCredentials(
+                    accessToken: result.accessToken,
+                    userId: uid,
+                    countryCode: cc.isEmpty ? "US" : cc.uppercased(),
+                    refreshToken: result.refreshToken,
+                    expiresAt: result.expiresAt)
+                extra.saveTidal(creds)
+                token = creds.accessToken
+                userId = creds.userId
+                country = creds.countryCode
+                status = "登录成功:用户 \(creds.userId),地区 \(creds.countryCode),过期自动续期"
+                AppLog.log("Tidal", "PKCE 登录成功,地区 \(creds.countryCode)")
+            }
+        }
     }
 
     /// 归一化粘贴内容:整段 oauth2/token JSON 自动提取 access_token/user_id/地区;
@@ -1074,11 +1335,16 @@ struct TidalSettingsView: View {
     }
 
     private func save() {
+        let raw = normalizePastedToken()
+        // token 没变就保留 PKCE 的 refresh/过期时间,别手动保存把续期清了
+        let keep = extra.tidal?.accessToken == raw ? extra.tidal : nil
         let creds = TidalCredentials(
-            accessToken: normalizePastedToken(),
+            accessToken: raw,
             userId: userId.trimmingCharacters(in: .whitespaces),
             countryCode: country.trimmingCharacters(in: .whitespaces)
-                .uppercased())
+                .uppercased(),
+            refreshToken: keep?.refreshToken ?? "",
+            expiresAt: keep?.expiresAt ?? 0)
         extra.saveTidal(creds)
         status = "已保存,回首页搜歌试试"
     }
@@ -1192,6 +1458,82 @@ struct DeezerSettingsView: View {
                     status = "连接失败:ARL 不对或已过期"
                 }
             }
+        }
+    }
+}
+
+// MARK: - Tidal 登录页(WKWebView 拦截 redirect 拿 code)
+
+struct TidalLoginSheet: View {
+    /// code 为 nil = 用户取消
+    let onFinish: (String?, TidalAuth.PKCE?) -> Void
+    @State private var pkce = TidalAuth.makePKCE()
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let url = TidalAuth.authorizeURL(pkce: pkce) {
+                    TidalLoginWebView(url: url) { code in
+                        onFinish(code, pkce)
+                    }
+                } else {
+                    Text("登录地址拼不出来")
+                        .foregroundStyle(Color(.label))
+                }
+            }
+            .navigationTitle("登录 Tidal")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { onFinish(nil, nil) }
+                }
+            }
+            .onAppear { AppLog.log("Tidal", "打开 PKCE 登录页") }
+        }
+    }
+}
+
+struct TidalLoginWebView: UIViewRepresentable {
+    let url: URL
+    let onCode: (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onCode: onCode) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView()
+        webView.navigationDelegate = context.coordinator
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let onCode: (String) -> Void
+        private var delivered = false
+
+        init(onCode: @escaping (String) -> Void) { self.onCode = onCode }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if let url = navigationAction.request.url,
+               url.host == "tidal.com",
+               url.path.hasPrefix("/android/login/auth") {
+                // 登录成功跳回 redirect,code 在 query 里;拦下不加载
+                decisionHandler(.cancel)
+                let code = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first { $0.name == "code" }?.value
+                if let code, !code.isEmpty, !delivered {
+                    delivered = true
+                    AppLog.log("Tidal", "PKCE 登录拿到 code,开始换 token")
+                    onCode(code)
+                } else {
+                    AppLog.warn("Tidal", "redirect 里没有 code")
+                }
+                return
+            }
+            decisionHandler(.allow)
         }
     }
 }
