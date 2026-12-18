@@ -40,8 +40,7 @@ enum SourcePriority: String, CaseIterable {
 /// Qobuz / Tidal / Deezer(后三家无损,填自己账号凭证才出现)。
 /// 私人服务器与 Qobuz 的先后由 SourcePriority 设置决定
 /// (默认私人服务器优先),其后依次 Tidal、Deezer。
-/// QQ 音乐只在发现页提供榜单列表,点歌按兜底链匹配播放,
-/// 不作音源。Spotify 按 wf 要求不加。
+/// 发现页只留这四家的官网歌单/推荐。Spotify 按 wf 要求不加。
 enum TrackSource: String, CaseIterable {
     case local
     case subsonic
