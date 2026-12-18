@@ -103,18 +103,100 @@ enum CoverImageCache {
         defer { Task { await gate.release() } }
         // 排队期间可能已被别的请求下好
         if let hit = cache.object(forKey: key as NSString) { return hit }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 15
-        guard let (data, response) = try? await session.data(
-                for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let image = downsample(data: data, maxPixel: maxPixel)
-        else {
-            return nil
+        // Tidal 歌单封面实机全灰:有封面 URL 但图不显示。
+        // 原因多半是尺寸段被 CDN 拒(squareImage 只放行
+        // 部分方尺寸,promotions/pages 的 image 是宽图,
+        // 按 750x750 请求会被拒)。逐个试方图+宽图尺寸,
+        // 任一成功即用;网络失败重试一次。失败记日志
+        // (状态码/类型/字节,同 URL 只记一次防刷屏)。
+        for candidate in candidateURLs(for: url) {
+            for attempt in 1...2 {
+                var request = URLRequest(url: candidate)
+                request.timeoutInterval = 15
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.setValue(
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) "
+                    + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                    + "Version/18.5 Mobile/15E148 Safari/604.1",
+                    forHTTPHeaderField: "User-Agent")
+                request.setValue("image/avif,image/webp,image/*,*/*;q=0.8",
+                                 forHTTPHeaderField: "Accept")
+                if candidate.host?.contains("tidal.com") == true {
+                    request.setValue("https://tidal.com/",
+                                     forHTTPHeaderField: "Referer")
+                }
+                do {
+                    let (data, response) = try await session.data(
+                        for: request)
+                    let http = response as? HTTPURLResponse
+                    let status = http?.statusCode ?? 0
+                    if status == 200,
+                       let image = downsample(data: data,
+                                              maxPixel: maxPixel) {
+                        if candidate != url {
+                            AppLog.log("封面",
+                                "原尺寸被拒,换尺寸成功 \(AppLog.url(candidate))")
+                        }
+                        store(image, forKey: key as NSString)
+                        writeDisk(image, key: key)
+                        return image
+                    }
+                    logFailureOnce(url: candidate,
+                                   detail: "HTTP \(status) "
+                                   + "type=\(http?.mimeType ?? "?") "
+                                   + "bytes=\(data.count)")
+                    break // HTTP 明确拒绝:换尺寸,不重试同一地址
+                } catch {
+                    logFailureOnce(url: candidate,
+                                   detail: "网络失败 "
+                                   + error.localizedDescription)
+                    if attempt == 1 {
+                        try? await Task.sleep(
+                            nanoseconds: 600_000_000)
+                        continue
+                    }
+                }
+            }
         }
-        store(image, forKey: key as NSString)
-        writeDisk(image, key: key)
-        return image
+        return nil
+    }
+
+    /// Tidal CDN 尺寸兜底:原地址优先,其后方图
+    /// 320/640/750/1080 与宽图 1080x720/750x500/640x360。
+    /// 非 Tidal 地址只试原地址,不乱改别人的 URL。
+    private static func candidateURLs(for url: URL) -> [URL] {
+        guard url.host == "resources.tidal.com" else { return [url] }
+        let sizes = ["320x320", "640x640", "750x750", "1080x1080",
+                     "1080x720", "750x500", "640x360", "160x160"]
+        var result = [url]
+        let path = url.path
+        // 路径形如 /images/a/b/c/d/750x750.jpg
+        let parts = path.split(separator: "/").map(String.init)
+        guard let last = parts.last, last.hasSuffix(".jpg") else {
+            return result
+        }
+        let base = "/" + parts.dropLast().joined(separator: "/")
+        for size in sizes {
+            let candidate = "https://resources.tidal.com\(base)/\(size).jpg"
+            if let candidateURL = URL(string: candidate),
+               !result.contains(candidateURL) {
+                result.append(candidateURL)
+            }
+        }
+        return result
+    }
+
+    private static var loggedFailures: Set<String> = []
+    private static let failureLock = NSLock()
+
+    private static func logFailureOnce(url: URL, detail: String) {
+        failureLock.lock()
+        let first = loggedFailures.insert(url.absoluteString).inserted
+        if loggedFailures.count > 200 { loggedFailures.removeAll() }
+        failureLock.unlock()
+        if first {
+            AppLog.warn("封面", "下载失败 \(AppLog.url(url)) \(detail)")
+        }
     }
 
     // MARK: 磁盘缓存(Caches/CoverImages,系统空间紧张时可清)
