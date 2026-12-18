@@ -10,9 +10,10 @@ import SwiftUI
 //     ?countryCode=&audioquality=HI_RES_LOSSLESS|LOSSLESS|HIGH
 //     &playbackmode=STREAM&assetpresentation=FULL,Bearer access token。
 //   manifest 是 base64:BTS(JSON,urls 直链)或 DASH(XML 分片)。
-//   DASH 分片 AVPlayer 播不了、单文件下载也拼不了,这里遇到
-//   DASH 就降一档重试(通常 LOSSLESS 是 BTS FLAC 直链),
-//   所以 Hi-Res 只在返回 BTS 时拿到,需真 token 实测确认。
+//   DASH 分片 AVPlayer 播不了、单文件下载也拼不了;Hi-Res 还常
+//   给 FLAC-in-MP4 容器,AVPlayer 同样解不了(实机缓存 0% 卡死)。
+//   所以优先 LOSSLESS(CD FLAC,BTS 裸直链),Hi-Res 只在确认
+//   是 BTS 裸直链时才用,DASH/MP4 容器立刻降档。
 // - Deezer:deemix / streamrip 的 gw-light + media get_url:
 //   搜索走公开 api.deezer.com/search(免登录,但本 App 只在
 //   填了 ARL 后才显示 Deezer 分区);播放/下载用 ARL cookie 调
@@ -222,15 +223,17 @@ enum TidalService {
         }
     }
 
-    /// 播放/下载直链:HI_RES_LOSSLESS -> LOSSLESS -> HIGH 依次试,
-    /// 只接受 BTS 直链 manifest;DASH 分片降档重试。
+    /// 播放/下载直链:LOSSLESS(CD FLAC,BTS 直链最稳)优先,
+    /// HI_RES_LOSSLESS 次之——实机卡死过:Hi-Res 常给 DASH 分片,
+    /// 或 FLAC-in-MP4 容器 AVPlayer 解不了、缓存一直 0%。
+    /// 只接受 BTS 直链 manifest;DASH/MP4 容器立刻降档重试。
     /// 返回 (直链, 音质文字, 扩展名)
     static func streamURL(for track: Track) async throws -> (URL, String, String) {
         guard let creds = await credentials(), creds.isValid,
               let id = track.sourceId else {
             throw MultiSourceError.unplayable("Tidal 还没填 token,去设置里填")
         }
-        for quality in ["HI_RES_LOSSLESS", "LOSSLESS", "HIGH"] {
+        for quality in ["LOSSLESS", "HI_RES_LOSSLESS", "HIGH"] {
             guard let (status, data) = await get(
                 path: "/tracks/\(id)/playbackinfopostpaywall",
                 query: ["countryCode": creds.countryCode,
@@ -244,15 +247,27 @@ enum TidalService {
                presentation != "FULL" { continue }
             guard let manifestB64 = ExtraJSON.string(dict["manifest"]),
                   let manifestData = Data(base64Encoded: manifestB64) else { continue }
-            let mime = ExtraJSON.string(dict["manifestMimeType"]) ?? ""
+            let mime = (ExtraJSON.string(dict["manifestMimeType"]) ?? "")
+                .lowercased()
+            // DASH 分段清单:AVPlayer 播不了也拼不成单文件,立刻降档
+            if mime.contains("dash") { continue }
             guard mime.contains("bts") || mime.contains("emu"),
                   let manifest = ExtraJSON.dict(manifestData),
                   let urls = manifest["urls"] as? [String],
-                  let first = urls.first, let url = URL(string: first)
-            else { continue } // DASH 分片:降一档找 BTS 直链
+                  !urls.isEmpty,
+                  let first = urls.first, let url = URL(string: first),
+                  first.hasPrefix("http")
+            else { continue } // 不是 BTS 直链:降一档再试
             let codec = (ExtraJSON.string(manifest["codecs"]) ?? "").lowercased()
+            let manifestMime =
+                (ExtraJSON.string(manifest["mimeType"]) ?? "").lowercased()
+            // FLAC 装在 MP4 容器里 AVPlayer 解不了(实机缓存 0% 卡死),
+            // 这种也当拿不到,降档找裸 FLAC/AAC 直链
+            if manifestMime.contains("mp4") && codec.contains("flac") {
+                continue
+            }
             let isFLAC = codec.contains("flac")
-                || (ExtraJSON.string(manifest["mimeType"]) ?? "").contains("flac")
+                || manifestMime.contains("flac")
             let label: String
             switch quality {
             case "HI_RES_LOSSLESS": label = "Tidal · Hi-Res FLAC"
