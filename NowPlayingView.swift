@@ -41,6 +41,9 @@ private struct NowPlayingContent: View {
                             .font(.caption)
                             .foregroundStyle(Color(.secondaryLabel))
                     }
+                    if let track = player.currentTrack {
+                        TrackActionsView(track: track, iconSize: 19)
+                    }
                 }
 
                 if let track = player.currentTrack {
@@ -460,38 +463,68 @@ struct QueueView: View {
 
 struct LyricsView: View {
     @EnvironmentObject var player: PlayerEngine
+    @EnvironmentObject var qobuz: QobuzDownloader
     let track: Track
     @ObservedObject var progress: PlayerProgress
     @State private var lines: [LyricLine] = []
+    @State private var source: String?
+    @State private var isLoading = true
+    @State private var loadToken = 0
 
     var body: some View {
         Group {
             if lines.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "text.quote")
-                        .font(.largeTitle)
-                        .foregroundStyle(Color(.secondaryLabel))
-                    Text("没有歌词")
-                        .foregroundStyle(Color(.secondaryLabel))
-                    Text("把同名 .lrc 文件和歌曲一起导入即可显示")
-                        .font(.caption)
-                        .foregroundStyle(Color(.secondaryLabel))
+                    if isLoading {
+                        ProgressView()
+                        Text("正在找歌词…")
+                            .foregroundStyle(Color(.secondaryLabel))
+                        Text("原音源 → LRCLIB → 网易云 → QQ")
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    } else {
+                        Image(systemName: "text.quote")
+                            .font(.largeTitle)
+                            .foregroundStyle(Color(.secondaryLabel))
+                        Text("没有找到歌词")
+                            .foregroundStyle(Color(.secondaryLabel))
+                        Text("六个来源都查过了;也可以把同名 .lrc 和歌曲一起导入")
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                            .multilineTextAlignment(.center)
+                        Button("重新找一次") { loadToken += 1 }
+                            .buttonStyle(.bordered)
+                            .tint(Theme.accent)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 20) {
-                            ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
+                            ForEach(Array(lines.enumerated()),
+                                    id: \.element.id) { index, line in
                                 Text(line.text.isEmpty ? "♪" : line.text)
-                                    .font(isCurrent(index) ? .title3.bold() : .body)
+                                    .font(isCurrent(index)
+                                          ? .title3.bold() : .body)
                                     .multilineTextAlignment(.center)
-                                    .foregroundStyle(isCurrent(index) ? Theme.accent : Color(.secondaryLabel))
-                                    .scaleEffect(isCurrent(index) ? 1.05 : 1.0)
+                                    .foregroundStyle(isCurrent(index)
+                                        ? Theme.accent
+                                        : Color(.secondaryLabel))
+                                    .scaleEffect(isCurrent(index)
+                                                 ? 1.05 : 1.0)
                                     .id(index)
                                     .onTapGesture {
-                                        if let t = line.time { player.seek(to: t) }
+                                        if let t = line.time {
+                                            player.seek(to: t)
+                                        }
                                     }
+                            }
+                            if let source {
+                                Text("歌词来源:\(source)")
+                                    .font(.caption2)
+                                    .foregroundStyle(
+                                        Color(.tertiaryLabel))
                             }
                         }
                         .padding(.vertical, 120)
@@ -503,13 +536,23 @@ struct LyricsView: View {
                             proxy.scrollTo(newIndex, anchor: .center)
                         }
                     }
+                    .onAppear {
+                        if let index = currentIndex {
+                            proxy.scrollTo(index, anchor: .center)
+                        }
+                    }
                 }
             }
         }
-        .onAppear { lines = LyricsLoader.load(for: track) }
-        .onChange(of: track.id) { _, _ in lines = LyricsLoader.load(for: track) }
-        // 云端歌缓存下完切本地文件后 url 变了,歌词这时才有,要重读
-        .onChange(of: track.url) { _, _ in lines = LyricsLoader.load(for: track) }
+        .task(id: "\(track.id)|\(track.url.path)|\(loadToken)") {
+            isLoading = true
+            let resolved = await LyricsResolver.shared.resolve(
+                track: track, qobuz: qobuz, force: loadToken > 0)
+            guard !Task.isCancelled else { return }
+            lines = resolved?.lines ?? []
+            source = resolved?.source
+            isLoading = false
+        }
     }
 
     private var currentIndex: Int? {
