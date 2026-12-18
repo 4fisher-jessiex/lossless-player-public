@@ -105,6 +105,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var streamPlayer: AVPlayer?
     private var streamItem: AVPlayerItem?
     private var streamStatusObservation: NSKeyValueObservation?
+    private var streamTimeControlObservation: NSKeyValueObservation?
     private var streamEndObserver: NSObjectProtocol?
     private var streamStartedAt: Date? // 流播开始时刻,超时没出声就降级等缓存
     private var streamDidStartPlaying = false
@@ -395,8 +396,10 @@ final class PlayerEngine: NSObject, ObservableObject {
         anchorPosition = 0
         anchorDate = nil
 
+        AppLog.log("播放", "切歌 \(queueIndex + 1)/\(queue.count)「\(track.title)」- \(track.artist) 音源=\(track.effectiveSource.label) 云端=\(track.isCloud ? "是" : "否")")
         // 云端歌但本地已有缓存文件:直接播本地(按音源查各自索引)
         if track.isCloud, let local = localFileURL(for: track) {
+            AppLog.log("播放", "本地已有缓存,直接播本地 \(local.lastPathComponent)")
             track.url = local
             queue[queueIndex] = track
             queueTracks = queue
@@ -447,9 +450,11 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private func startLocalTrack(_ track: Track, from startTime: TimeInterval, autoplay: Bool) {
         guard let file = try? AVAudioFile(forReading: track.url), file.length > 0 else {
+            AppLog.error("播放", "本地文件打不开/解不了:\(track.url.lastPathComponent)")
             handleUnplayable(track)
             return
         }
+        AppLog.log("播放", "本地播放 \(track.url.lastPathComponent) 采样率=\(Int(file.processingFormat.sampleRate))Hz 声道=\(file.processingFormat.channelCount) 起点=\(Int(startTime))s autoplay=\(autoplay ? "是" : "否")")
         consecutiveFailures = 0
         audioFile = file
         duration = Double(file.length) / file.processingFormat.sampleRate
@@ -486,6 +491,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     private func handleUnplayable(_ track: Track) {
+        AppLog.warn("播放", "「\(track.title)」播不了,连续失败=\(consecutiveFailures + 1)/队列\(queue.count)")
         // 播不了就跳下一首;但全队列都播不了时必须停下,
         // 否则 next() -> startCurrent() 无限递归爆栈
         consecutiveFailures += 1
@@ -532,11 +538,13 @@ final class PlayerEngine: NSObject, ObservableObject {
         cacheFailed = false
         waitingForCache = false
         triedSources.insert(track.effectiveSource)
+        AppLog.log("播放", "云端播放「\(track.title)」音源=\(track.effectiveSource.label) 边听模式=\(streamMode.rawValue) 已试=\(triedSources.map(\.label).sorted().joined(separator: "/"))")
         if track.effectiveSource.isMultiSource {
             startMultiTrack(track, generation: gen, attempt: attempt)
             return
         }
         guard let qobuz else {
+            AppLog.error("播放", "Qobuz 层没注入,走换源")
             handleSourceFailure(track, generation: gen, attempt: attempt)
             return
         }
@@ -646,8 +654,10 @@ final class PlayerEngine: NSObject, ObservableObject {
                               self.attemptCounter == attempt else { return }
                         self.cacheProgress = nil
                         if let localURL {
+                            AppLog.log("播放", "Qobuz 缓存下完,切本地 \(localURL.lastPathComponent)")
                             self.switchToLocalFile(localURL, trackKey: track.id)
                         } else {
+                            AppLog.warn("播放", "Qobuz 缓存失败 waitingForCache=\(self.waitingForCache ? "是" : "否")")
                             self.cacheFailed = true
                             if self.waitingForCache {
                                 // 流也失败了、缓存也失败:换下一家音源
@@ -666,12 +676,14 @@ final class PlayerEngine: NSObject, ObservableObject {
                 let (streamURL, formatId) = try await qobuz.streamURL(trackId: qid)
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
+                AppLog.log("播放", "Qobuz 流地址拿到 format_id=\(formatId),开始流播")
                 track.qualityText = formatId == "5" ? "MP3 320kbps" : "FLAC"
                 self.currentTrack = track
                 self.beginStreaming(url: streamURL, generation: gen, attempt: attempt)
             } catch {
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
+                AppLog.warn("播放", "Qobuz 流地址失败:\(error.localizedDescription)")
                 self.streamAddressFailed(track, generation: gen, attempt: attempt)
             }
         }
@@ -723,8 +735,10 @@ final class PlayerEngine: NSObject, ObservableObject {
                           self.attemptCounter == attempt else { return }
                     self.cacheProgress = nil
                     if let localURL {
+                        AppLog.log("播放", "\(track.effectiveSource.label)缓存下完,切本地 \(localURL.lastPathComponent)")
                         self.switchToLocalFile(localURL, trackKey: track.id)
                     } else {
+                        AppLog.warn("播放", "\(track.effectiveSource.label)缓存失败 waitingForCache=\(self.waitingForCache ? "是" : "否") 原因=\(self.multi?.lastFailure[track.id] ?? "(无)")")
                         self.cacheFailed = true
                         if self.waitingForCache {
                             self.handleSourceFailure(track, generation: gen,
@@ -738,10 +752,11 @@ final class PlayerEngine: NSObject, ObservableObject {
         // 2) 同时拿流地址边下边播
         Task { @MainActor in
             do {
-                let (streamURL, quality, _) =
+                let (streamURL, quality, ext) =
                     try await MultiSourceService.streamURL(for: track)
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
+                AppLog.log("播放", "\(track.effectiveSource.label)流地址拿到 \(quality) ext=\(ext),开始流播")
                 var updated = track
                 updated.qualityText = quality
                 self.updateQueueTrack(updated)
@@ -749,6 +764,14 @@ final class PlayerEngine: NSObject, ObservableObject {
             } catch {
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
+                let reason: String
+                if let multiError = error as? MultiSourceError,
+                   case .unplayable(let message) = multiError {
+                    reason = message
+                } else {
+                    reason = error.localizedDescription
+                }
+                AppLog.warn("播放", "\(track.effectiveSource.label)流地址失败:\(reason)")
                 self.streamAddressFailed(track, generation: gen, attempt: attempt)
             }
         }
@@ -761,8 +784,10 @@ final class PlayerEngine: NSObject, ObservableObject {
         // Deezer 本来就没流地址,等临时下载解密;纯流模式也等
         if (streamMode == .streamOnly
             && track.effectiveSource != .deezer) || cacheFailed {
+            AppLog.warn("播放", "没流地址且没缓存可等(模式=\(streamMode.rawValue) cacheFailed=\(cacheFailed ? "是" : "否")),换源")
             handleSourceFailure(track, generation: gen, attempt: attempt)
         } else {
+            AppLog.log("播放", "没流地址,等缓存下完播本地")
             waitingForCache = true
             isBuffering = true
         }
@@ -797,7 +822,9 @@ final class PlayerEngine: NSObject, ObservableObject {
             ? "前面音源" : track.effectiveSource.label
         let remaining = TrackSource.fallbackOrder
             .filter { !triedSources.contains($0) }
+        AppLog.warn("换源", "\(failedLabel)播不了「\(track.title)」,剩余可试=\(remaining.map(\.label).joined(separator: "/"))")
         guard !remaining.isEmpty else {
+            AppLog.error("换源", "兜底链全试完,放弃这首")
             isBuffering = false
             fallbackStatus = nil
             handleUnplayable(track)
@@ -806,12 +833,14 @@ final class PlayerEngine: NSObject, ObservableObject {
         Task { @MainActor in
             for source in remaining {
                 guard self.generation == gen else { return }
+                AppLog.log("换源", "试下一家:\(source.label)")
                 self.fallbackStatus =
                     "\(failedLabel)播不了,正在换\(source.label)…"
                 self.triedSources.insert(source)
                 if let switched = await self.resolveOnSource(
                     source, original: track) {
                     guard self.generation == gen else { return }
+                    AppLog.log("换源", "\(source.label)有这首,换过去播")
                     self.updateQueueTrack(switched)
                     // 那家本地可能早下过/缓存过
                     if let local = self.localFileURL(for: switched) {
@@ -829,6 +858,7 @@ final class PlayerEngine: NSObject, ObservableObject {
                 }
             }
             guard self.generation == gen else { return }
+            AppLog.error("换源", "剩余音源都没匹配上,放弃这首")
             self.isBuffering = false
             self.fallbackStatus = nil
             self.handleUnplayable(track)
@@ -879,6 +909,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     private func beginStreaming(url: URL, generation gen: Int, attempt: Int) {
+        AppLog.log("AVPlayer", "开始流播 \(AppLog.url(url))")
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
@@ -892,6 +923,18 @@ final class PlayerEngine: NSObject, ObservableObject {
                 guard let self, self.generation == gen,
                       self.attemptCounter == attempt,
                       self.streamItem === item else { return }
+                switch item.status {
+                case .readyToPlay:
+                    let dur = item.duration.seconds
+                    AppLog.log("AVPlayer", "readyToPlay 时长=\(dur.isFinite ? String(Int(dur)) + "s" : "?")")
+                case .failed:
+                    let err = item.error as NSError?
+                    AppLog.error("AVPlayer", "item failed domain=\(err?.domain ?? "?") code=\(err?.code ?? 0):\(item.error?.localizedDescription ?? "无错误信息")")
+                case .unknown:
+                    AppLog.log("AVPlayer", "item status=unknown")
+                @unknown default:
+                    AppLog.log("AVPlayer", "item status=其他")
+                }
                 if item.status == .failed {
                     self.teardownStream()
                     if self.streamMode == .streamOnly || self.cacheFailed {
@@ -908,6 +951,24 @@ final class PlayerEngine: NSObject, ObservableObject {
                 }
             }
         }
+        streamTimeControlObservation = player.observe(
+            \.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor in
+                guard let self, self.generation == gen,
+                      self.attemptCounter == attempt,
+                      self.streamPlayer === player else { return }
+                switch player.timeControlStatus {
+                case .playing:
+                    AppLog.log("AVPlayer", "timeControl=playing")
+                case .waitingToPlayAtSpecifiedRate:
+                    AppLog.warn("AVPlayer", "timeControl=waiting 原因=\(player.reasonForWaitingToPlay?.rawValue ?? "?")")
+                case .paused:
+                    AppLog.log("AVPlayer", "timeControl=paused")
+                @unknown default:
+                    AppLog.log("AVPlayer", "timeControl=其他")
+                }
+            }
+        }
         streamEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { [weak self] _ in
@@ -919,6 +980,7 @@ final class PlayerEngine: NSObject, ObservableObject {
 
         try? AVAudioSession.sharedInstance().setActive(true)
         if !userPausedWhileBuffering {
+            AppLog.log("AVPlayer", "play() 已调用")
             player.play()
             isPlaying = true
             anchorPosition = currentTime
@@ -929,8 +991,12 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     /// 缓存下完:流播中切本地文件,在当前位置续播(均衡器随之恢复)
     private func switchToLocalFile(_ localURL: URL, trackKey: String) {
-        guard var track = currentTrack, track.id == trackKey else { return }
+        guard var track = currentTrack, track.id == trackKey else {
+            AppLog.warn("播放", "切本地被忽略(曲目已变) \(localURL.lastPathComponent)")
+            return
+        }
         let position = currentTime
+        AppLog.log("播放", "切本地续播 \(localURL.lastPathComponent) 位置=\(Int(position))s")
         // 等缓存时 isPlaying 是 false,但用户没按过暂停就该自动出声
         let wasPlaying = (isPlaying || waitingForCache || isBuffering)
             && !userPausedWhileBuffering
@@ -949,6 +1015,8 @@ final class PlayerEngine: NSObject, ObservableObject {
     private func teardownStream() {
         streamStatusObservation?.invalidate()
         streamStatusObservation = nil
+        streamTimeControlObservation?.invalidate()
+        streamTimeControlObservation = nil
         if let streamEndObserver {
             NotificationCenter.default.removeObserver(streamEndObserver)
             self.streamEndObserver = nil
@@ -1023,6 +1091,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             if t.isFinite, t > 0 {
                 if !streamDidStartPlaying {
                     streamDidStartPlaying = true
+                    AppLog.log("AVPlayer", "流播出声了(t=\(String(format: "%.1f", t))s)")
                     isBuffering = false
                     fallbackStatus = nil // 换源成功出声,提示撤掉
                     consecutiveFailures = 0
@@ -1035,6 +1104,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             }
             if !streamDidStartPlaying, let started = streamStartedAt,
                Date().timeIntervalSince(started) > 15 {
+                AppLog.warn("AVPlayer", "15 秒没出声,降级(模式=\(streamMode.rawValue) cacheFailed=\(cacheFailed ? "是" : "否"))")
                 // 15 秒还没出声(多半是流格式/网络问题):降级等缓存;
                 // 纯流媒体或缓存已失败没得等,走兜底链换下一家
                 let timedOutTrack = currentTrack
