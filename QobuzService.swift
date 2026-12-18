@@ -46,6 +46,7 @@ struct QFileURLResponse: Decodable {
     let url: String?
     let mime_type: String?
     let sampling_rate: Double?
+    let bit_depth: Int?
     let format_id: Int?
 }
 
@@ -1003,6 +1004,8 @@ private struct QDownloadJob {
     let number: Int?
     /// true = 边听边缓存模式:落 Documents/Cache,不进音乐库、不标记已下载
     var isCacheOnly = false
+    /// 预缓存下一首(可被点播抢占取消)
+    var isPrecache = false
 }
 
 /// 边听模式(设置页三选一,默认边听边下载)
@@ -1049,6 +1052,9 @@ final class QobuzDownloader: ObservableObject {
 
     private var token: String?
     private var pendingJobs: [UUID: QDownloadJob] = [:]
+    private var activeJobId: UUID?
+    private var activeJob: QDownloadJob?
+    private var activeJobTask: Task<URL, Error>?
     private var activeSession: URLSession?
     private var currentTask: URLSessionDataTask?
     /// 边下边播喂数通道:trackId -> feed / 等 5% 起播的回调
@@ -1455,6 +1461,7 @@ final class QobuzDownloader: ObservableObject {
     /// 纯流媒体模式直接返回不存(也不回调,播放引擎只走流播)。
     /// 已有本地文件(下载或缓存)直接回调;已在队列就挂上回调不重复下。
     func cacheTrack(_ track: QTrack, priority: Bool,
+                    precache: Bool = false,
                     onProgressive: ((ProgressiveFeed) -> Void)? = nil,
                     completion: @escaping (URL?) -> Void) {
         if let local = localFileURL(forTrackId: track.id) {
@@ -1488,7 +1495,8 @@ final class QobuzDownloader: ObservableObject {
         enqueue([QDownloadJob(track: track,
                               folder: cacheOnly ? cacheURL : musicURL,
                               number: nil,
-                              isCacheOnly: cacheOnly)],
+                              isCacheOnly: cacheOnly,
+                              isPrecache: precache)],
                 priority: priority)
         // 没登录等原因没入队:立刻回调失败,免得播放器干等
         let queued = queue.contains {
@@ -1498,6 +1506,11 @@ final class QobuzDownloader: ObservableObject {
             AppLog.warn("Qobuz", "缓存没入队(没登录?)「\(track.title ?? track.id)」")
             fireCacheHandlers(trackId: track.id, url: nil)
         }
+    }
+
+    /// 当前进行中的喂数通道(播放引擎 tick 兜底轮询用)
+    func progressiveFeed(trackId: String) -> ProgressiveFeed? {
+        feeds[trackId]
     }
 
     private func fireCacheHandlers(trackId: String, url: URL?) {
@@ -1525,17 +1538,43 @@ final class QobuzDownloader: ObservableObject {
     }
 
     /// 拿流播地址:和下载同一套 getFileUrl,音质 27->7->6->5 降档
-    func streamURL(trackId: String) async throws -> (url: URL, formatId: String) {
+    func streamURL(trackId: String) async throws
+        -> (url: URL, formatId: String, formatInfo: AudioFormatInfo) {
         let token = try requireToken()
         AppLog.log("Qobuz", "取流地址 track=\(trackId)")
         for formatId in ["27", "7", "6", "5"] {
             do {
-                if let u = try await QobuzAPI.fileURL(
-                    trackId: trackId, formatId: formatId,
-                    appId: appId, secret: appSecret, token: token),
-                   !u.isEmpty, let url = URL(string: u) {
+                let info = try await QobuzAPI.fileURLInfo(
+                    trackId: trackId, formatId: formatId, intent: "stream",
+                    appId: appId, secret: appSecret, token: token)
+                if let u = info.url, !u.isEmpty, let url = URL(string: u) {
                     AppLog.log("Qobuz", "取流成功 format_id=\(formatId) \(AppLog.url(url))")
-                    return (url, formatId)
+                    // 档位名义值兜底,响应里的采样率/位深优先
+                    var formatInfo = AudioFormatInfo()
+                    switch formatId {
+                    case "27":
+                        formatInfo = AudioFormatInfo(
+                            format: "FLAC", sampleRateHz: 192_000, bitDepth: 24)
+                    case "7":
+                        formatInfo = AudioFormatInfo(
+                            format: "FLAC", sampleRateHz: 96_000, bitDepth: 24)
+                    case "6":
+                        formatInfo = AudioFormatInfo(
+                            format: "FLAC", sampleRateHz: 44_100, bitDepth: 16)
+                    default:
+                        formatInfo = AudioFormatInfo(
+                            format: "MP3", sampleRateHz: 44_100,
+                            bitrateKbps: 320)
+                    }
+                    if let rate = info.sampling_rate, rate > 0 {
+                        // sampling_rate 可能是 kHz(44.1)或 Hz(44100)
+                        formatInfo.sampleRateHz = rate < 1000
+                            ? Int(rate * 1000) : Int(rate)
+                    }
+                    if let depth = info.bit_depth, depth > 0 {
+                        formatInfo.bitDepth = depth
+                    }
+                    return (url, formatId, formatInfo)
                 }
                 AppLog.warn("Qobuz", "format_id=\(formatId) 没给 URL,降档")
             } catch {
@@ -1685,10 +1724,26 @@ final class QobuzDownloader: ObservableObject {
             return
         }
         errorMessage = nil
+        if priority, let active = activeJob, active.isPrecache,
+           !jobs.contains(where: { $0.track.id == active.track.id }) {
+            // 点播抢占预缓存:取消正在下的预缓存那首
+            AppLog.log("Qobuz", "点播抢占预缓存:取消「\(active.track.title ?? active.track.id)」")
+            activeJobTask?.cancel()
+        }
         for job in jobs {
-            // 同一首已在队列里等/下,就不重复入队
+            // 同一首已在队列里等/下,就不重复入队;
+            // 点播的正是预缓存那首时升级为点播,别被取消
             let alreadyQueued = queue.contains {
                 $0.trackId == job.track.id && ($0.state == .pending || $0.state == .downloading)
+            }
+            if alreadyQueued, priority, !job.isPrecache {
+                if activeJob?.track.id == job.track.id {
+                    activeJob?.isPrecache = false
+                }
+                for (id, pending) in pendingJobs
+                where pending.track.id == job.track.id {
+                    pendingJobs[id]?.isPrecache = false
+                }
             }
             guard !alreadyQueued else { continue }
             let item = QDownloadItem(trackId: job.track.id, name: displayName(job.track))
@@ -1723,13 +1778,19 @@ final class QobuzDownloader: ObservableObject {
             currentName = queue[index].name
             progressFraction = 0
             progressDetail = "准备中..."
+            activeJobId = itemId
+            activeJob = job
             do {
                 let token = try requireToken()
                 try FileManager.default.createDirectory(
                     at: job.folder, withIntermediateDirectories: true)
-                let dest = try await downloadTrack(
-                    job.track, folder: job.folder, token: token,
-                    number: job.number, itemId: itemId)
+                let task = Task {
+                    try await self.downloadTrack(
+                        job.track, folder: job.folder, token: token,
+                        number: job.number, itemId: itemId)
+                }
+                activeJobTask = task
+                let dest = try await task.value
                 if job.isCacheOnly {
                     // 边听边缓存:只记缓存索引,不进库、不标记已下载、不刷音乐库
                     recordCached(trackId: job.track.id, fileURL: dest)
@@ -1747,16 +1808,32 @@ final class QobuzDownloader: ObservableObject {
                     queue[i].detail = "完成"
                 }
             } catch {
-                if let i = queue.firstIndex(where: { $0.id == itemId }) {
-                    queue[i].state = .failed
-                    queue[i].detail = "失败"
+                let cancelled = error is CancellationError
+                    || (error as? URLError)?.code == .cancelled
+                if cancelled, job.isPrecache {
+                    // 被点播抢占的预缓存:不算失败,不弹错
+                    AppLog.log("Qobuz", "预缓存已取消「\(job.track.title ?? job.track.id)」")
+                    if let i = queue.firstIndex(where: { $0.id == itemId }) {
+                        queue.remove(at: i)
+                    }
+                    feeds.removeValue(forKey: job.track.id)?.fail()
+                    progressiveHandlers.removeValue(forKey: job.track.id)
+                    fireCacheHandlers(trackId: job.track.id, url: nil)
+                } else {
+                    if let i = queue.firstIndex(where: { $0.id == itemId }) {
+                        queue[i].state = .failed
+                        queue[i].detail = "失败"
+                    }
+                    feeds.removeValue(forKey: job.track.id)?.fail()
+                    progressiveHandlers.removeValue(forKey: job.track.id)
+                    fireCacheHandlers(trackId: job.track.id, url: nil)
+                    errorMessage = friendlyError(
+                        error, action: "下载失败:\(qHans(job.track.title ?? job.track.id))")
                 }
-                feeds.removeValue(forKey: job.track.id)?.fail()
-                progressiveHandlers.removeValue(forKey: job.track.id)
-                fireCacheHandlers(trackId: job.track.id, url: nil)
-                errorMessage = friendlyError(
-                    error, action: "下载失败:\(qHans(job.track.title ?? job.track.id))")
             }
+            activeJobId = nil
+            activeJob = nil
+            activeJobTask = nil
         }
         isDownloading = false
         currentName = ""
@@ -1858,6 +1935,11 @@ final class QobuzDownloader: ObservableObject {
                 await attachLyrics(trackId: track.id, audioURL: dest, formatId: fid, token: token)
                 return dest
             } catch {
+                if error is CancellationError
+                    || (error as? URLError)?.code == .cancelled {
+                    feed.fail()
+                    throw error // 被抢占取消,不重试
+                }
                 AppLog.warn("Qobuz", "下载尝试 \(attempt)/3 失败:\(error.localizedDescription)")
                 lastError = error
                 if let fresh = try? await QobuzAPI.fileURL(
