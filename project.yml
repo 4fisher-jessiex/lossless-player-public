@@ -8,6 +8,7 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - App.swift
+      - AppLog.swift
       - Models.swift
       - FLACMetadata.swift
       - Lyrics.swift
