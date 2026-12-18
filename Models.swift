@@ -73,6 +73,64 @@ enum TrackSource: String, CaseIterable {
     }
 }
 
+/// 播放页格式信息:格式/采样率/位深/比特率/文件大小,
+/// 能拿到多少显示多少(本地探文件、云端取流信息、缓存完
+/// 再探本地文件修正)。fileSizeEstimated=true 时大小是估算。
+struct AudioFormatInfo: Hashable {
+    var format: String? = nil        // FLAC / MP3 / M4A…
+    var sampleRateHz: Int? = nil
+    var bitDepth: Int? = nil
+    var bitrateKbps: Int? = nil
+    var fileSizeBytes: Int64? = nil
+    var fileSizeEstimated = false
+    var channels: Int? = nil
+
+    var displayLine: String? {
+        var parts: [String] = []
+        if let format, !format.isEmpty { parts.append(format) }
+        if let bitDepth, bitDepth > 0 { parts.append("\(bitDepth)bit") }
+        if let sampleRateHz, sampleRateHz > 0 {
+            let khz = Double(sampleRateHz) / 1000
+            let text = khz.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0f", khz)
+                : String(format: "%.1f", khz)
+            parts.append("\(text)kHz")
+        }
+        if let bitrateKbps, bitrateKbps > 0 {
+            parts.append("\(bitrateKbps)kbps")
+        }
+        if let channels, channels > 0 {
+            parts.append(channels == 1 ? "单声道"
+                         : channels == 2 ? "立体声" : "\(channels)声道")
+        }
+        if let fileSizeBytes, fileSizeBytes > 0 {
+            let mb = Double(fileSizeBytes) / 1_048_576
+            let size = mb >= 1
+                ? String(format: "%.1fMB", mb)
+                : String(format: "%.0fKB", Double(fileSizeBytes) / 1024)
+            parts.append((fileSizeEstimated ? "约" : "") + size)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// 用新信息补齐/覆盖旧信息(云端先有档位信息,
+    /// 缓存完探到真实文件再修正大小/采样率)
+    func merged(with other: AudioFormatInfo?) -> AudioFormatInfo {
+        guard let other else { return self }
+        var result = self
+        if let v = other.format { result.format = v }
+        if let v = other.sampleRateHz { result.sampleRateHz = v }
+        if let v = other.bitDepth { result.bitDepth = v }
+        if let v = other.bitrateKbps { result.bitrateKbps = v }
+        if let v = other.fileSizeBytes {
+            result.fileSizeBytes = v
+            result.fileSizeEstimated = other.fileSizeEstimated
+        }
+        if let v = other.channels { result.channels = v }
+        return result
+    }
+}
+
 /// 一首歌曲:本地文件,或云端曲目(还没下载,边下边播)
 struct Track: Identifiable, Hashable {
     var id: String {
@@ -105,6 +163,8 @@ struct Track: Identifiable, Hashable {
     var sourceId: String? = nil
     /// 音源附加参数:私人服务器存文件后缀(flac/mp3…),下载落盘定扩展名用
     var sourceExtra: String? = nil
+    /// 格式/采样率/位深/比特率/大小(播放页显示)
+    var formatInfo: AudioFormatInfo? = nil
 
     /// 显示兜底:标题/歌手/专辑为空或纯空格时绝不显示空白
     /// (私人服务器等音源偶有空字段)。本地文件用文件名兜底。
@@ -153,6 +213,7 @@ struct Track: Identifiable, Hashable {
             && lhs.source == rhs.source
             && lhs.sourceId == rhs.sourceId
             && lhs.qualityText == rhs.qualityText
+            && lhs.formatInfo == rhs.formatInfo
     }
 }
 
