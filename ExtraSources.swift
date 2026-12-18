@@ -454,6 +454,28 @@ enum TidalService {
         }
     }
 
+    /// Tidal 歌词:v1 /tracks/{id}/lyrics,subtitles 是同步
+    /// LRC,lyrics 是纯文本;没歌词接口回 400/404,静默 nil。
+    static func lyrics(trackId: String) async -> String? {
+        guard let creds = await credentials(), creds.isValid else {
+            return nil
+        }
+        guard let (status, data) = await get(
+            path: "/tracks/\(trackId)/lyrics",
+            query: ["countryCode": creds.countryCode,
+                    "locale": "en_US", "deviceType": "BROWSER"],
+            token: creds.accessToken),
+              status == 200, let dict = ExtraJSON.dict(data) else {
+            AppLog.log("歌词", "Tidal 没拿到(或这首没歌词)")
+            return nil
+        }
+        if let subtitles = ExtraJSON.string(dict["subtitles"]),
+           subtitles.contains("[") {
+            return subtitles
+        }
+        return ExtraJSON.string(dict["lyrics"])
+    }
+
     // MARK: 发现页官方歌单(没登录返回空,板块不显示)
 
     struct Playlist: Identifiable {
@@ -466,9 +488,10 @@ enum TidalService {
     /// Tidal 图片字段是 uuid,要把横杠换斜杠再拼 CDN 地址。
     /// 歌单封面必须优先 squareImage(方图):image 是宽图,
     /// 按方图尺寸请求 CDN 会拒绝,界面就只剩灰色占位。
-    /// 750x750 是歌单方图稳定可用的尺寸。
+    /// 默认 640x640;个别图这个尺寸也被 CDN 拒时,
+    /// CoverCache 会自动换 320/750/1080/宽图尺寸重试。
     private static func coverURL(uuid: String?,
-                                 size: Int = 750) -> URL? {
+                                 size: Int = 640) -> URL? {
         guard var value = uuid?.trimmingCharacters(
             in: .whitespacesAndNewlines), !value.isEmpty else {
             return nil
@@ -592,6 +615,9 @@ enum TidalService {
             collectPlaylists(dict, into: &playlists, seen: &seen)
             let withCover = playlists.filter { $0.coverURL != nil }.count
             AppLog.log("Tidal", "发现歌单 \(path) 捞到 \(playlists.count) 张,有封面 \(withCover) 张")
+            if let sample = playlists.first(where: { $0.coverURL != nil })?.coverURL {
+                AppLog.log("Tidal", "封面样例 \(AppLog.url(sample))")
+            }
             if !playlists.isEmpty {
                 return Array(playlists.prefix(20))
             }
@@ -1426,6 +1452,50 @@ enum DeezerService {
             }
         }
         return dict
+    }
+
+    /// Deezer 歌词:gw-light song.getLyrics(要 ARL 会话),
+    /// LYRICS_SYNC_JSON 是带时间戳的行,拼成 LRC;
+    /// 没有同步就退 LYRICS_TEXT 纯文本。失败静默 nil。
+    static func lyrics(trackId: String) async -> String? {
+        guard let arl = await arl() else { return nil }
+        let dict: [String: Any]
+        do {
+            dict = try await gwAuthed(
+                method: "song.getLyrics", arl: arl,
+                body: ["sng_id": trackId],
+                step: "Deezer 取歌词(song.getLyrics)")
+        } catch {
+            AppLog.log("歌词", "Deezer 没拿到:\(error.localizedDescription)")
+            return nil
+        }
+        guard let results = dict["results"] as? [String: Any] else {
+            return nil
+        }
+        if let sync = results["LYRICS_SYNC_JSON"] as? [[String: Any]],
+           !sync.isEmpty {
+            let lines: [String] = sync.compactMap { item in
+                guard let text = ExtraJSON.string(item["line"]),
+                      !text.trimmingCharacters(
+                          in: .whitespaces).isEmpty else { return nil }
+                if let stamp = ExtraJSON.string(item["lrc_timestamp"]),
+                   !stamp.isEmpty {
+                    return stamp.hasPrefix("[") ? "\(stamp)\(text)"
+                        : "[\(stamp)]\(text)"
+                }
+                if let ms = ExtraJSON.int(item["milliseconds"]) {
+                    let total = ms / 1000
+                    return String(format: "[%02d:%02d.%02d]%@",
+                                  total / 60, total % 60,
+                                  (ms % 1000) / 10, text)
+                }
+                return nil
+            }
+            if lines.count >= 3 {
+                return lines.joined(separator: "\n")
+            }
+        }
+        return ExtraJSON.string(results["LYRICS_TEXT"])
     }
 
     /// 测试 ARL:返回用户 id,无效返回 nil
