@@ -945,6 +945,7 @@ struct SettingsView: View {
     @EnvironmentObject var multi: MultiSourceStore
     @EnvironmentObject var subsonic: SubsonicStore
     @EnvironmentObject var extra: ExtraSourceStore
+    @ObservedObject private var health = AccountHealthStore.shared
     @State private var cacheSize: Int64 = 0
     @State private var showClearCacheConfirm = false
     /// 音源优先级,存 UserDefaults,改完立即生效
@@ -974,7 +975,7 @@ struct SettingsView: View {
             } header: {
                 Text("边听模式")
             } footer: {
-                Text("点播在线歌曲(私人服务器/Qobuz/Tidal/Deezer)时怎么存。Deezer 加密文件必须下完解密才能播,纯流模式下到临时目录。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
+                Text("点播在线歌曲(私人服务器/Qobuz/Tidal/Deezer)时怎么存。四家音源都缓存到约 5% 就开播(Deezer 边下边解密);纯流模式 Deezer/Tidal DASH 下到临时目录边播。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
             }
 
             Section {
@@ -991,12 +992,14 @@ struct SettingsView: View {
                                 .font(.body)
                                 .foregroundStyle(Color(.label))
                             Text(subsonic.isConfigured
-                                 ? (subsonic.serverInfo ?? "已配置")
+                                 ? health.status(for: .subsonic).detail
                                  : "未配置 · Navidrome 等 Subsonic 协议")
                                 .font(.caption)
                                 .foregroundStyle(Color(.secondaryLabel))
                                 .lineLimit(1)
                         }
+                        Spacer()
+                        AccountStatusBadge(source: .subsonic)
                     }
                     .padding(.vertical, 2)
                 }
@@ -1015,6 +1018,33 @@ struct SettingsView: View {
             }
 
             Section {
+                HStack(spacing: 12) {
+                    Image(systemName: "waveform.badge.magnifyingglass")
+                        .font(.title3)
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Qobuz")
+                            .font(.body)
+                            .foregroundStyle(Color(.label))
+                        Text(qobuz.isLoggedIn
+                             ? health.status(for: .qobuz).detail
+                             : "未登录 · 去 Qobuz 标签页填 token")
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    AccountStatusBadge(source: .qobuz)
+                }
+                .padding(.vertical, 2)
+            } header: {
+                Text("Qobuz")
+            } footer: {
+                Text("启动和进设置页会自动检测四家音源账号状态;Tidal token 临期自动续,过期徽标会变红提示重登。")
+            }
+
+            Section {
                 NavigationLink {
                     TidalSettingsView()
                 } label: {
@@ -1028,12 +1058,14 @@ struct SettingsView: View {
                                 .font(.body)
                                 .foregroundStyle(Color(.label))
                             Text(extra.tidalConfigured
-                                 ? "已填 token · \(extra.tidal?.countryCode ?? "")"
-                                 : "未配置 · 填 access token")
+                                 ? health.status(for: .tidal).detail
+                                 : "未配置 · 登录或填 access token")
                                 .font(.caption)
                                 .foregroundStyle(Color(.secondaryLabel))
                                 .lineLimit(1)
                         }
+                        Spacer()
+                        AccountStatusBadge(source: .tidal)
                     }
                     .padding(.vertical, 2)
                 }
@@ -1050,12 +1082,14 @@ struct SettingsView: View {
                                 .font(.body)
                                 .foregroundStyle(Color(.label))
                             Text(extra.deezerConfigured
-                                 ? "已填 ARL"
+                                 ? health.status(for: .deezer).detail
                                  : "未配置 · 填 ARL")
                                 .font(.caption)
                                 .foregroundStyle(Color(.secondaryLabel))
                                 .lineLimit(1)
                         }
+                        Spacer()
+                        AccountStatusBadge(source: .deezer)
                     }
                     .padding(.vertical, 2)
                 }
@@ -1134,6 +1168,10 @@ struct SettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             cacheSize = qobuz.cacheSizeBytes()
+            Task {
+                await AccountHealthStore.shared.checkAll(
+                    qobuz: qobuz, reason: "进设置页")
+            }
         }
         .confirmationDialog("清除全部缓存?", isPresented: $showClearCacheConfirm,
                             titleVisibility: .visible) {
