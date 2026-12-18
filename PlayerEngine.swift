@@ -518,12 +518,12 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     // MARK: 云端边下边播 + 换源兜底链
     //
-    // 在线音源只剩私人服务器和 Qobuz,私人服务器优先。
-    // 任一家播不了时去另一家搜同名同歌手匹配播放(换到私人
-    // 服务器时按歌名歌手在服务器搜索,没有就跳过);两家都
-    // 试完才报错提示跳下一首。榜单待匹配曲目也先私人服务器、
-    // 再 Qobuz。界面同步显示「XX播不了,正在换 YY…」
-    // (fallbackStatus)。
+    // 在线音源只剩私人服务器和 Qobuz,先后按音源优先级
+    // 设置(默认私人服务器优先)。任一家播不了时去另一家
+    // 搜同名同歌手匹配播放(换到私人服务器时按歌名歌手
+    // 在服务器搜索,没有就跳过);两家都试完才报错提示跳
+    // 下一首。榜单待匹配曲目也按优先级顺序匹配。界面
+    // 同步显示「XX播不了,正在换 YY…」(fallbackStatus)。
 
     private func startCloudTrack(_ track: Track, generation gen: Int) {
         attemptCounter += 1
@@ -543,12 +543,43 @@ final class PlayerEngine: NSObject, ObservableObject {
         startTimer() // 缓存进度/流播超时靠 tick 推进
         Task { @MainActor in
             var track = track
-            // 榜单待匹配曲目(还没有 Qobuz id):私人服务器优先,
-            // 先去服务器搜同名同歌手,找到就播自己的歌;
-            // 没找到/没配置再走下面 Qobuz 匹配。
+            let priority = SourcePriority.current
+            // 榜单待匹配曲目(还没有 Qobuz id)且 Qobuz 优先:
+            // 先去 Qobuz 搜同名同歌手,匹配上就播 Qobuz;
+            // 没匹配上再走下面私人服务器匹配。
+            if track.qobuzId == nil, priority == .qobuzFirst,
+               !self.triedSources.contains(.qobuz) {
+                self.triedSources.insert(.qobuz)
+                self.fallbackStatus = "正在 Qobuz 找「\(track.title)」…"
+                if let matchedTrack = await self.matchOnQobuz(track) {
+                    guard self.generation == gen,
+                          self.attemptCounter == attempt else { return }
+                    track = matchedTrack
+                    if let qid = track.qobuzId,
+                       let local = qobuz.localFileURL(forTrackId: qid) {
+                        track.url = local
+                        self.updateQueueTrack(track)
+                        self.fallbackStatus = nil
+                        self.startLocalTrack(
+                            track, from: 0,
+                            autoplay: !self.userPausedWhileBuffering)
+                        return
+                    }
+                    self.fallbackStatus = nil
+                } else {
+                    guard self.generation == gen,
+                          self.attemptCounter == attempt else { return }
+                    self.fallbackStatus = "Qobuz 没有,正在换私人服务器…"
+                }
+            }
+            // 榜单待匹配曲目:私人服务器优先时先来这里;
+            // Qobuz 优先且 Qobuz 没匹配上时也来这里兜底。
+            // 去服务器搜同名同歌手,找到就播自己的歌。
             if track.qobuzId == nil, !self.triedSources.contains(.subsonic) {
                 self.triedSources.insert(.subsonic)
-                self.fallbackStatus = "正在私人服务器找「\(track.title)」…"
+                if priority == .subsonicFirst {
+                    self.fallbackStatus = "正在私人服务器找「\(track.title)」…"
+                }
                 if let switched = await self.resolveOnSource(
                     .subsonic, original: track) {
                     guard self.generation == gen,
@@ -570,12 +601,20 @@ final class PlayerEngine: NSObject, ObservableObject {
                 }
                 guard self.generation == gen,
                       self.attemptCounter == attempt else { return }
-                self.fallbackStatus = "私人服务器没有,正在换 Qobuz…"
+                if priority == .subsonicFirst {
+                    self.fallbackStatus = "私人服务器没有,正在换 Qobuz…"
+                }
             }
-            // 榜单歌还没有 Qobuz id:再去 Qobuz 搜同名同歌手匹配
+            // 榜单歌还没有 Qobuz id:私人服务器优先时这时才去
+            // Qobuz 搜同名同歌手匹配;Qobuz 优先时前面已试过,
+            // 两家都没有,报错跳下一首。
             if track.qobuzId == nil {
-                guard let matched = await qobuz.resolveTrack(
-                    title: track.title, artist: track.artist, quiet: true) else {
+                if self.triedSources.contains(.qobuz) {
+                    self.handleSourceFailure(track, generation: gen, attempt: attempt)
+                    return
+                }
+                self.triedSources.insert(.qobuz)
+                guard let matchedTrack = await self.matchOnQobuz(track) else {
                     guard self.generation == gen else { return }
                     // Qobuz 也没匹配上:两家都试过了,报错跳下一首
                     self.handleSourceFailure(track, generation: gen, attempt: attempt)
@@ -583,21 +622,10 @@ final class PlayerEngine: NSObject, ObservableObject {
                 }
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
-                track.qobuzId = matched.id
-                track.sourceId = matched.id
-                if track.duration <= 0, let d = matched.duration {
-                    track.duration = TimeInterval(d)
-                    self.duration = track.duration
-                }
-                if track.album.isEmpty || track.album == "未知专辑" {
-                    track.album = matched.album?.title ?? track.album
-                }
-                if track.coverURL == nil {
-                    track.coverURL = matched.album?.image?.bestURL
-                }
-                self.updateQueueTrack(track)
+                track = matchedTrack
                 // 匹配到的歌本地可能早下过
-                if let local = qobuz.localFileURL(forTrackId: matched.id) {
+                if let qid = track.qobuzId,
+                   let local = qobuz.localFileURL(forTrackId: qid) {
                     track.url = local
                     self.updateQueueTrack(track)
                     self.fallbackStatus = nil
@@ -646,6 +674,31 @@ final class PlayerEngine: NSObject, ObservableObject {
                 self.streamAddressFailed(track, generation: gen, attempt: attempt)
             }
         }
+    }
+
+    /// 榜单待匹配曲目去 Qobuz 搜同名同歌手,匹配上把
+    /// Qobuz id/时长/专辑/封面填回曲目并同步队列;
+    /// 没匹配上返回 nil。
+    private func matchOnQobuz(_ track: Track) async -> Track? {
+        guard let qobuz,
+              let matched = await qobuz.resolveTrack(
+                title: track.title, artist: track.artist, quiet: true)
+        else { return nil }
+        var track = track
+        track.qobuzId = matched.id
+        track.sourceId = matched.id
+        if track.duration <= 0, let d = matched.duration {
+            track.duration = TimeInterval(d)
+            duration = track.duration
+        }
+        if track.album.isEmpty || track.album == "未知专辑" {
+            track.album = matched.album?.title ?? track.album
+        }
+        if track.coverURL == nil {
+            track.coverURL = matched.album?.image?.bestURL
+        }
+        updateQueueTrack(track)
+        return track
     }
 
     /// 私人服务器边下边播:和 Qobuz 同一套三模式逻辑。
@@ -716,7 +769,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         currentTrack = track
     }
 
-    /// 本音源播不了:按兜底链(私人服务器->Qobuz)去没试过的
+    /// 本音源播不了:按兜底链(音源优先级顺序)去没试过的
     /// 那家找同名同歌手,找到就换过去播;两家都试完才报错
     /// 跳下一首。同一 attempt 的多个失败信号只处理一次。
     private func handleSourceFailure(_ track: Track, generation gen: Int,
