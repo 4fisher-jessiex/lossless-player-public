@@ -1663,6 +1663,39 @@ final class QobuzDownloader: ObservableObject {
         return dedupById(items)
     }
 
+    /// 中文歌单:官方推荐多英文,按华语关键词搜歌单,
+    /// 筛掉无关英文单,中文标题排前面。失败返回空静默隐藏。
+    func chinesePlaylists() async -> [QSearchPlaylistItem] {
+        guard let token = try? requireToken() else { return [] }
+        let appId = self.appId
+        let batches = await withTaskGroup(
+            of: (Int, [QSearchPlaylistItem]).self
+        ) { group in
+            for (index, keyword) in
+                ChinesePlaylist.keywords.enumerated() {
+                group.addTask {
+                    let items = (try? await QobuzAPI.searchPlaylists(
+                        query: keyword, appId: appId,
+                        token: token)) ?? []
+                    return (index, items)
+                }
+            }
+            var collected: [(Int, [QSearchPlaylistItem])] = []
+            for await pair in group { collected.append(pair) }
+            return collected.sorted { $0.0 < $1.0 }
+        }
+        let merged = dedupById(batches.flatMap { $0.1 }.filter {
+            ChinesePlaylist.matches($0.name, $0.owner?.name)
+        })
+        let sorted = merged.enumerated().sorted {
+            let a = ChinesePlaylist.score($0.element.name ?? "")
+            let b = ChinesePlaylist.score($1.element.name ?? "")
+            return a == b ? $0.offset < $1.offset : a < b
+        }.map { $0.element }
+        AppLog.log("Qobuz", "中文歌单搜到 \(sorted.count) 张")
+        return Array(sorted.prefix(20))
+    }
+
     /// 搜索结果点单曲:直接下这一首到 Music 根目录
     func downloadSingle(_ item: QSearchTrackItem) async {
         guard !item.id.isEmpty else { return }
