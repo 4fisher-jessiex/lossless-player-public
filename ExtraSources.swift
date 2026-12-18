@@ -176,7 +176,8 @@ enum TidalAuth {
 //   登录(login.tidal.com/authorize + android redirect),
 //   这种 token 取流是 BTS 直链;过期用 refresh_token 自动续。
 //   手动粘 token 入口保留(网页 token 只能搜、播不了)。
-//   DASH 分片 AVPlayer 播不了、单文件下载也拼不了;直链
+//   PKCE 实机取流是 DASH MPD:下载解析拼分段、流播等缓存。
+//   直链
 //   FLAC-in-MP4 容器 AVPlayer 同样解不了(实机缓存 0% 卡死),
 //   那种仍降档。所以优先 LOSSLESS,Hi-Res 次之。
 // - Deezer:deemix / streamrip 的 gw-light + media get_url:
@@ -449,9 +450,11 @@ enum TidalService {
     }
 
     /// 播放/下载地址:LOSSLESS 优先,HI_RES_LOSSLESS 次之。
-    /// 接受两种 manifest:BTS 直链(kind=.direct)和 EMU/HLS
-    /// (kind=.hls,urls[0] 是 .m3u8,流播给 AVPlayer、下载
-    /// 拼分段);DASH 和直链 FLAC-in-MP4 仍降档重试。
+    /// 接受三种 manifest:BTS 直链(kind=.direct)、EMU/HLS
+    /// (kind=.hls,流播给 AVPlayer、下载拼分段)、DASH
+    /// (kind=.dash,PKCE 登录实机三档都是 dash+xml MPD,
+    /// AVPlayer 播不了,下载解析 MPD 拼分段、流播等缓存);
+    /// 直链 FLAC-in-MP4 仍降档重试。
     static func streamInfo(for track: Track) async throws -> StreamInfo {
         guard let creds = await credentials(), creds.isValid,
               let id = track.sourceId else {
@@ -489,10 +492,20 @@ enum TidalService {
             let mime = (ExtraJSON.string(dict["manifestMimeType"]) ?? "")
                 .lowercased()
             AppLog.log("Tidal", "档位 \(quality) manifestMimeType=\(mime.isEmpty ? "(空)" : mime)")
-            // DASH 分段清单:AVPlayer 播不了也拼不成单文件,立刻降档
+            // DASH 分段清单(PKCE 登录实机三档都是这个):
+            // MPD 原文带走,下载侧解析拼分段,流播等缓存
             if mime.contains("dash") {
-                AppLog.warn("Tidal", "档位 \(quality) 是 DASH 分段,AVPlayer 播不了,降档")
-                continue
+                let label: String
+                switch quality {
+                case "HI_RES_LOSSLESS": label = "Tidal · Hi-Res FLAC"
+                case "LOSSLESS": label = "Tidal · FLAC"
+                default: label = "Tidal · AAC 320k"
+                }
+                AppLog.log("Tidal", "取流成功 \(label) kind=DASH ext=m4a MPD=\(manifestData.count)B")
+                return StreamInfo(
+                    url: URL(string: "tidal-dash://track/\(id)")!,
+                    quality: label, ext: "m4a", kind: .dash,
+                    manifestData: manifestData)
             }
             guard mime.contains("bts") || mime.contains("emu"),
                   let manifest = ExtraJSON.dict(manifestData),
