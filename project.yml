@@ -21,6 +21,7 @@ targets:
       - QobuzService.swift
       - QobuzView.swift
       - DiscoverView.swift
+      - ArtistPageView.swift
       - MultiSource.swift
       - CoverCache.swift
       - Subsonic.swift
