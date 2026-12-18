@@ -181,12 +181,19 @@ enum SubsonicService {
                      params: [String: String] = [:],
                      timeout: TimeInterval = 15) async throws -> [String: Any] {
         guard let url = apiURL(config: config, endpoint: endpoint, params: params)
-        else { throw SubsonicError.badURL }
+        else {
+            AppLog.error("私人服务器", "接口地址拼不出来 endpoint=\(endpoint)")
+            throw SubsonicError.badURL
+        }
+        // 只记域名+路径:查询串里有认证 token/salt,绝不入日志
+        AppLog.log("私人服务器", "GET \(AppLog.url(url))")
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
         let data: Data
         do {
             let (body, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            AppLog.log("私人服务器", "\(endpoint) -> HTTP \(status)(\(body.count)B)")
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 throw SubsonicError.network("HTTP \(http.statusCode)")
             }
@@ -194,17 +201,20 @@ enum SubsonicService {
         } catch let error as SubsonicError {
             throw error
         } catch {
+            AppLog.error("私人服务器", "\(endpoint) 网络失败:\(error.localizedDescription)")
             throw SubsonicError.network(error.localizedDescription)
         }
         guard let object = try? JSONSerialization.jsonObject(with: data),
               let root = object as? [String: Any],
               let resp = root["subsonic-response"] as? [String: Any] else {
+            AppLog.error("私人服务器", "\(endpoint) 返回不是 Subsonic 协议数据")
             throw SubsonicError.network("服务器返回的不是 Subsonic 协议数据,地址可能填错了")
         }
         if (resp["status"] as? String) != "ok" {
             let err = resp["error"] as? [String: Any]
             let code = (err?["code"] as? NSNumber)?.intValue ?? 0
             let message = err?["message"] as? String ?? "未知错误"
+            AppLog.error("私人服务器", "\(endpoint) 服务器报错 code=\(code):\(message)")
             throw SubsonicError.server(code: code, message: message)
         }
         return resp
@@ -230,7 +240,11 @@ enum SubsonicService {
     /// 换源匹配时传短超时,服务器连不上不拖住换 Qobuz。
     static func search(query: String,
                        timeout: TimeInterval = 15) async -> [SourceTrack]? {
-        guard let config = await currentConfig(), config.isValid else { return nil }
+        guard let config = await currentConfig(), config.isValid else {
+            AppLog.warn("私人服务器", "搜索跳过:没配置")
+            return nil
+        }
+        AppLog.log("私人服务器", "搜索「\(query)」超时=\(Int(timeout))s")
         guard let resp = try? await call(
             config: config, endpoint: "search3.view",
             params: ["query": query, "songCount": "50",
@@ -240,6 +254,7 @@ enum SubsonicService {
             return nil
         }
         let songs = result["song"] as? [[String: Any]] ?? []
+        AppLog.log("私人服务器", "搜索返回 \(songs.count) 首")
         return songs.compactMap { songTrack(from: $0, config: config) }
     }
 
@@ -326,14 +341,19 @@ enum SubsonicService {
     /// 返回 (地址, 音质文字, 扩展名),和 MultiSourceService.streamURL 同形状
     static func streamURL(for track: Track) async throws -> (URL, String, String) {
         guard let config = await currentConfig(), config.isValid else {
+            AppLog.warn("私人服务器", "取流跳过:没配置")
             throw SubsonicError.notConfigured
         }
         guard let songId = track.sourceId,
               let url = apiURL(config: config, endpoint: "stream.view",
                                params: ["id": songId, "format": "raw",
                                         "estimateContentLength": "true"])
-        else { throw SubsonicError.badURL }
+        else {
+            AppLog.error("私人服务器", "stream 地址拼不出来(缺 id?)")
+            throw SubsonicError.badURL
+        }
         let ext = (track.sourceExtra ?? "flac").lowercased()
+        AppLog.log("私人服务器", "取流「\(track.title)」id=\(songId) format=raw ext=\(ext) \(AppLog.url(url))")
         return (url, track.qualityText, ext)
     }
 
