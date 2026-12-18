@@ -419,6 +419,16 @@ struct SongListView: View {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         }
+        if !discover.privateNewest.isEmpty {
+            discoverHeader("最新入库", "私人服务器")
+            DiscoverPrivateAlbumRow(albums: discover.privateNewest)
+                .discoverRowStyle()
+        }
+        if !discover.privateRandom.isEmpty {
+            discoverHeader("随机专辑", "私人服务器")
+            DiscoverPrivateAlbumRow(albums: discover.privateRandom)
+                .discoverRowStyle()
+        }
         if !discover.newAlbums.isEmpty {
             discoverHeader("新专辑", "Qobuz 官方推荐")
             DiscoverAlbumRow(albums: discover.newAlbums)
@@ -434,10 +444,38 @@ struct SongListView: View {
             DiscoverPlaylistRow(playlists: discover.editorPlaylists)
                 .discoverRowStyle()
         }
-        chartRows(title: "热歌榜", source: "QQ 音乐 · 点歌走私人服务器/Qobuz",
-                  tracks: discover.qqHot)
-        chartRows(title: "新歌榜", source: "QQ 音乐 · 点歌走私人服务器/Qobuz",
-                  tracks: discover.qqNew)
+        if !discover.tidalPlaylists.isEmpty {
+            discoverHeader("官方推荐歌单", "Tidal")
+            DiscoverSourcePlaylistRow(items: discover.tidalPlaylists.map {
+                playlist in
+                DiscoverSourcePlaylistRow.Item(
+                    id: "tidal:\(playlist.id)",
+                    title: playlist.title,
+                    subtitle: playlist.subtitle,
+                    coverURL: playlist.coverURL,
+                    loadTracks: {
+                        await TidalService.playlistTracks(uuid: playlist.id)
+                    })
+            })
+            .discoverRowStyle()
+        }
+        chartRows(title: "热门单曲", source: "Deezer 官方榜单",
+                  tracks: discover.deezerChart)
+        if !discover.deezerPlaylists.isEmpty {
+            discoverHeader("热门歌单", "Deezer 官方推荐")
+            DiscoverSourcePlaylistRow(items: discover.deezerPlaylists.map {
+                playlist in
+                DiscoverSourcePlaylistRow.Item(
+                    id: "deezer:\(playlist.id)",
+                    title: playlist.title,
+                    subtitle: playlist.subtitle,
+                    coverURL: playlist.coverURL,
+                    loadTracks: {
+                        await DeezerService.playlistTracks(id: playlist.id)
+                    })
+            })
+            .discoverRowStyle()
+        }
         if discover.hasLoaded && discover.allEmpty && !discover.isLoading {
             emptyDiscoverRow
         }
@@ -452,19 +490,18 @@ struct SongListView: View {
 
     @ViewBuilder
     private func chartRows(title: String, source: String,
-                           tracks: [ChartTrack]) -> some View {
+                           tracks: [SourceTrack]) -> some View {
         if !tracks.isEmpty {
             DiscoverHeaderRow(title: title, source: source) {
-                playChartTracks(tracks, from: 0, player: player)
+                playSourceTracks(tracks, from: 0, player: player)
             }
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 2, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
             ForEach(Array(tracks.prefix(10).enumerated()),
                     id: \.element.id) { index, item in
-                ChartTrackRow(rank: index + 1, item: item,
-                              isLast: index == min(tracks.count, 10) - 1) {
-                    playChartTracks(tracks, from: index, player: player)
+                ChartTrackRow(rank: index + 1, item: item) {
+                    playSourceTracks(tracks, from: index, player: player)
                 }
                 .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                 .listRowBackground(Color.clear)
