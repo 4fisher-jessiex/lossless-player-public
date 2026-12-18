@@ -455,20 +455,44 @@ final class MultiSourceStore: ObservableObject {
             .trimmingCharacters(in: .whitespaces)
     }
 
-    /// 带进度的单次下载(复用 Qobuz 的下载 delegate)
+    /// 带进度的单次下载(复用 Qobuz 的下载 delegate)。
+    /// 防卡死:请求停滞 20 秒系统超时 + 看门狗——25 秒没收到
+    /// 任何新字节就取消报错(走失败/换源),不再无限缓存 0%。
     private func downloadFile(from url: URL, to dest: URL, key: String) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let delegate = QDownloadDelegate()
-            let session = URLSession(configuration: .default,
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = 20
+            config.timeoutIntervalForResource = 900
+            let session = URLSession(configuration: config,
                                      delegate: delegate, delegateQueue: nil)
             activeSession = session
+            // 看门狗状态(delegate 回调在后台队列,用锁保护)
+            let lock = NSLock()
+            var lastBytes: Int64 = 0
+            var lastProgressAt = Date()
+            var finished = false
+            func markFinished() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if finished { return false }
+                finished = true
+                return true
+            }
+            let task = session.downloadTask(with: url)
             delegate.onProgress = { [weak self] written, expected, _ in
+                lock.lock()
+                if written > lastBytes {
+                    lastBytes = written
+                    lastProgressAt = Date()
+                }
+                lock.unlock()
                 Task { @MainActor in
                     guard let self, expected > 0 else { return }
                     self.fractions[key] = Double(written) / Double(expected)
                 }
             }
             delegate.onFinish = { [weak self] location in
+                guard markFinished() else { return }
                 do {
                     try FileManager.default.moveItem(at: location, to: dest)
                     Task { @MainActor in self?.activeSession = nil }
@@ -479,10 +503,27 @@ final class MultiSourceStore: ObservableObject {
                 }
             }
             delegate.onError = { [weak self] error in
+                guard markFinished() else { return }
                 Task { @MainActor in self?.activeSession = nil }
                 cont.resume(throwing: error)
             }
-            session.downloadTask(with: url).resume()
+            task.resume()
+            // 看门狗:每 5 秒查一次,25 秒无新字节就取消任务,
+            // onError 会以取消错误收尾 -> 上层失败提示/换源
+            Task.detached {
+                while true {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    lock.lock()
+                    let done = finished
+                    let stalled = Date().timeIntervalSince(lastProgressAt) > 25
+                    lock.unlock()
+                    if done { return }
+                    if stalled {
+                        task.cancel()
+                        return
+                    }
+                }
+            }
         }
     }
 }
