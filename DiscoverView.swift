@@ -414,8 +414,7 @@ struct ChartTrackRow: View {
     let onTap: () -> Void
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
+        HStack(spacing: 12) {
                 Text("\(rank)")
                     .font(.subheadline.bold().monospacedDigit())
                     .foregroundStyle(rank <= 3 ? Theme.accent : Color(.secondaryLabel))
@@ -432,14 +431,11 @@ struct ChartTrackRow: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Image(systemName: "play.circle")
-                    .font(.title3)
-                    .foregroundStyle(Color(.secondaryLabel))
+                TrackActionsView(track: item.playerTrack)
             }
             .padding(.vertical, 3)
             .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+            .onTapGesture { onTap() }
     }
 }
 
