@@ -97,12 +97,14 @@ struct QTrack: Decodable {
         performer = try? c.decode(QPerformer.self, forKey: .performer)
     }
 
-    /// 边下边播时由播放器曲目信息构造(搜索/榜单点播)
-    init(id: String, title: String?, trackNumber: Int?, performerName: String?) {
+    /// 边下边播时由播放器曲目信息构造(搜索/榜单点播);
+    /// duration 带上,缓存侧估算总大小/5% 阈值才准
+    init(id: String, title: String?, trackNumber: Int?,
+         performerName: String?, duration: Int? = nil) {
         self.id = id
         self.title = title
         self.track_number = trackNumber
-        self.duration = nil
+        self.duration = duration
         self.performer = performerName.map { QPerformer(name: $0) }
     }
 }
@@ -1022,6 +1024,10 @@ struct QDownloadItem: Identifiable {
     var state: QDownloadState = .pending
     var fraction: Double = 0
     var detail: String = ""
+    /// 边听边缓存(落 Cache,不进库)还是手动/边听边下载进库;
+    /// 界面标注用,免得缓存被看成自动下载进音乐库
+    var isCacheOnly = false
+    var isPrecache = false
 }
 
 /// 一首待下载的歌:曲目信息 + 落盘文件夹 + 文件名编号(歌单按顺序编号时指定)
@@ -1035,7 +1041,7 @@ private struct QDownloadJob {
     var isPrecache = false
 }
 
-/// 边听模式(设置页三选一,默认边听边下载)
+/// 边听模式(设置页三选一,默认边听边缓存)
 enum StreamCacheMode: String, CaseIterable, Identifiable {
     case download   // 边听边下载进音乐库
     case cache      // 边听边缓存到 Documents/Cache
@@ -1071,7 +1077,7 @@ final class QobuzDownloader: ObservableObject {
     // 错误提示(短句,界面内显示一条,可手动关掉,不刷屏)
     @Published var errorMessage: String?
     // 边听模式:下载进库 / 缓存到 Cache / 纯流媒体(UserDefaults 持久化)
-    @Published var streamMode: StreamCacheMode = .download {
+    @Published var streamMode: StreamCacheMode = .cache {
         didSet {
             UserDefaults.standard.set(streamMode.rawValue, forKey: "stream_cache_mode")
         }
@@ -1903,13 +1909,21 @@ final class QobuzDownloader: ObservableObject {
                 if activeJob?.track.id == job.track.id {
                     activeJob?.isPrecache = false
                 }
+                if let i = queue.firstIndex(where: {
+                    $0.trackId == job.track.id
+                        && ($0.state == .pending || $0.state == .downloading)
+                }) {
+                    queue[i].isPrecache = false
+                }
                 for (id, pending) in pendingJobs
                 where pending.track.id == job.track.id {
                     pendingJobs[id]?.isPrecache = false
                 }
             }
             guard !alreadyQueued else { continue }
-            let item = QDownloadItem(trackId: job.track.id, name: displayName(job.track))
+            var item = QDownloadItem(trackId: job.track.id, name: displayName(job.track))
+            item.isCacheOnly = job.isCacheOnly
+            item.isPrecache = job.isPrecache
             if priority, let firstPending = queue.firstIndex(where: { $0.state == .pending }) {
                 // 点播的歌插到等待队列最前面(正在下的那首不打断)
                 queue.insert(item, at: firstPending)
@@ -2137,6 +2151,17 @@ final class QobuzDownloader: ObservableObject {
             queue[i].fraction = fraction
             queue[i].detail = detail
         }
+    }
+
+    /// 播放时歌词补全:走 Qobuz 官方歌词接口,同步歌词
+    /// 返回 LRC 文本,只有纯文本就返回纯文本;没有/失败 nil。
+    func lyricsText(trackId: String) async -> String? {
+        guard isLoggedIn, let token else { return nil }
+        let fetched = try? await QobuzAPI.lyrics(
+            trackId: trackId, appId: appId, secret: appSecret,
+            token: token)
+        guard let fetched = fetched ?? nil else { return nil }
+        return fetched.isSynced ? fetched.lrcText : fetched.plainText
     }
 
     // 音频存好之后再拿歌词:歌词绝不能拖慢或搞坏音频下载。
