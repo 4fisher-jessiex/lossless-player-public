@@ -36,6 +36,39 @@ enum SourcePriority: String, CaseIterable {
     }
 }
 
+/// 中文歌单筛选:四音源官方推荐多是英文,发现页另开
+/// 中文板块——按华语关键词搜歌单,再用标题筛一遍,
+/// 只留中文/华语相关的,免得搜回来一堆无关英文单。
+enum ChinesePlaylist {
+    /// 各源搜歌单用的关键词(顺序即相关性优先顺序)
+    static let keywords = ["华语流行", "国语", "中文歌单", "Mandopop"]
+
+    static func containsCJK(_ s: String) -> Bool {
+        s.unicodeScalars.contains {
+            (0x4E00...0x9FFF).contains($0.value)
+                || (0x3400...0x4DBF).contains($0.value)
+        }
+    }
+
+    /// 标题(或副标题/描述)算不算中文歌单:
+    /// 带汉字,或英文标题里明说华语/Mandopop/C-Pop 等
+    static func matches(_ texts: String?...) -> Bool {
+        let joined = texts.compactMap { $0 }.joined(separator: " ")
+        if containsCJK(joined) { return true }
+        let lower = joined.lowercased()
+        return ["mandopop", "c-pop", "cpop", "cantopop",
+                "chinese", "mandarin", "cantonese",
+                "taiwan", "hong kong"].contains {
+            lower.contains($0)
+        }
+    }
+
+    /// 排序分:中文标题最靠前,其次英文华语单
+    static func score(_ title: String) -> Int {
+        containsCJK(title) ? 0 : 1
+    }
+}
+
 /// 音源:本地文件 / 私人服务器(Subsonic/Navidrome,自己的歌)/
 /// Qobuz / Tidal / Deezer(后三家无损,填自己账号凭证才出现)。
 /// 私人服务器与 Qobuz 的先后由 SourcePriority 设置决定
