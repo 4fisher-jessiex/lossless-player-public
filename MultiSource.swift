@@ -235,7 +235,20 @@ enum MultiSourceService {
 final class ProgressiveFeed: @unchecked Sendable {
     /// 拼接中的 .part 文件;拼完改名后切到 dest
     private(set) var fileURL: URL
-    let estimatedBytes: Int64
+    private(set) var estimatedBytes: Int64
+    /// 音频扩展名(loader 定 asset 后缀/UTI 用):flac/mp3/m4a…
+    let ext: String
+    var contentType: String {
+        switch ext.lowercased() {
+        case "flac": return "org.xiph.flac"
+        case "mp3": return "public.mp3"
+        case "ogg", "oga": return "org.xiph.ogg-audio"
+        case "wav": return "com.microsoft.waveform-audio"
+        case "aiff", "aif": return "public.aiff-audio"
+        case "aac": return "public.aac-audio"
+        default: return "com.apple.m4a-audio"
+        }
+    }
     private let lock = NSLock()
     private var _writtenBytes: Int64 = 0
     private var _finished = false
@@ -243,9 +256,16 @@ final class ProgressiveFeed: @unchecked Sendable {
     private var _readyFired = false
     private var observers: [() -> Void] = []
 
-    init(partURL: URL, estimatedBytes: Int64) {
+    init(partURL: URL, estimatedBytes: Int64, ext: String = "m4a") {
         self.fileURL = partURL
         self.estimatedBytes = estimatedBytes
+        self.ext = ext
+    }
+
+    /// 响应头拿到真实总长后修正估算(起播阈值跟着准)
+    func updateEstimated(_ total: Int64) {
+        guard total > 0 else { return }
+        lock.withLock { estimatedBytes = total }
     }
 
     var writtenBytes: Int64 { lock.withLock { _writtenBytes } }
@@ -316,12 +336,189 @@ final class ProgressiveFeed: @unchecked Sendable {
     }
 }
 
+
+/// 直链边下边写 .part 的下载器(私人服务器/Qobuz 直链、
+/// Deezer 加密文件共用):data task 数据一到就(经 transform
+/// 变换,Deezer 在这里边下边解密)写盘并更新 ProgressiveFeed,
+/// 写到约 5% 播放引擎就起播,后台继续下。支持 Range 断点
+/// 续下(Qobuz 重试用;服务器不支持 Range 回 200 就从头写)。
+/// 25 秒无新数据看门狗取消。delegate 串行队列,transform
+/// (解密)不在主线程跑。
+final class StreamingFileDownloader: NSObject,
+    URLSessionDataDelegate, @unchecked Sendable {
+    private let partURL: URL
+    private let feed: ProgressiveFeed
+    private let transform: ((Data) -> Data)?
+    private let finishTransform: (() -> Data)?
+    private let onProgress: (Int64, Int64) -> Void
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var written: Int64 = 0
+    private var expected: Int64 = 0
+    private var resumeOffset: Int64 = 0
+    private var lastDataAt = Date()
+    private var continuation: CheckedContinuation<Int64, Error>?
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var finished = false
+
+    init(partURL: URL, feed: ProgressiveFeed,
+         transform: ((Data) -> Data)? = nil,
+         finishTransform: (() -> Data)? = nil,
+         onProgress: @escaping (Int64, Int64) -> Void) {
+        self.partURL = partURL
+        self.feed = feed
+        self.transform = transform
+        self.finishTransform = finishTransform
+        self.onProgress = onProgress
+    }
+
+    /// 下到 partURL;resumeOffset>0 时带 Range 续下。
+    /// 返回写盘总字节(明文字节)。
+    func download(from url: URL, resumeOffset: Int64 = 0) async throws -> Int64 {
+        self.resumeOffset = resumeOffset
+        written = resumeOffset
+        if resumeOffset == 0 {
+            try? FileManager.default.removeItem(at: partURL)
+        }
+        if !FileManager.default.fileExists(atPath: partURL.path) {
+            guard FileManager.default.createFile(
+                atPath: partURL.path, contents: nil) else {
+                throw MultiSourceError.unplayable("临时文件创建失败")
+            }
+        }
+        handle = try FileHandle(forWritingTo: partURL)
+        try handle?.seekToEnd()
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 900
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(configuration: config, delegate: self,
+                                 delegateQueue: queue)
+        self.session = session
+        var request = URLRequest(url: url)
+        request.setValue(MultiSourceService.browserUA,
+                         forHTTPHeaderField: "User-Agent")
+        if resumeOffset > 0 {
+            request.setValue("bytes=\(resumeOffset)-",
+                             forHTTPHeaderField: "Range")
+        }
+        let task = session.dataTask(with: request)
+        self.task = task
+        // 看门狗:25 秒无新数据取消
+        Task.detached { [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self else { return }
+                let (done, stalled) = self.lock.withLock {
+                    (self.finished,
+                     Date().timeIntervalSince(self.lastDataAt) > 25)
+                }
+                if done { return }
+                if stalled {
+                    AppLog.warn("下载", "25 秒无新数据,看门狗取消 \(self.partURL.lastPathComponent)")
+                    self.task?.cancel()
+                    return
+                }
+            }
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            lock.withLock { continuation = cont }
+            task.resume()
+        }
+    }
+
+    private func complete(_ result: Result<Int64, Error>) {
+        let cont: CheckedContinuation<Int64, Error>? = lock.withLock {
+            if finished { return nil }
+            finished = true
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        try? handle?.close()
+        handle = nil
+        session?.finishTasksAndInvalidate()
+        session = nil
+        switch result {
+        case .success(let total): cont?.resume(returning: total)
+        case .failure(let error): cont?.resume(throwing: error)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 || status == 206 else {
+            AppLog.error("下载", "直链 HTTP \(status) \(partURL.lastPathComponent)")
+            completionHandler(.cancel)
+            complete(.failure(MultiSourceError.unplayable(
+                "下载 HTTP \(status)")))
+            return
+        }
+        if resumeOffset > 0, status == 200 {
+            // 服务器不支持 Range:从头写(内容同一首,feed 字节回退重数)
+            AppLog.warn("下载", "服务器不支持断点续下,从头下 \(partURL.lastPathComponent)")
+            try? handle?.truncate(atOffset: 0)
+            try? handle?.seek(toOffset: 0)
+            written = 0
+            resumeOffset = 0
+        }
+        if response.expectedContentLength > 0 {
+            expected = resumeOffset + response.expectedContentLength
+            feed.updateEstimated(expected)
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        lock.withLock { lastDataAt = Date() }
+        let plain = transform?(data) ?? data
+        guard !plain.isEmpty else { return }
+        do {
+            try handle?.write(contentsOf: plain)
+        } catch {
+            task?.cancel()
+            complete(.failure(error))
+            return
+        }
+        written += Int64(plain.count)
+        if feed.update(written: written) {
+            AppLog.log("下载", "已写 \(written)B 过起播阈值(约5%),通知边播 \(partURL.lastPathComponent)")
+        }
+        onProgress(written, expected)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error {
+            complete(.failure(error))
+            return
+        }
+        if let tail = finishTransform?(), !tail.isEmpty {
+            do {
+                try handle?.write(contentsOf: tail)
+                written += Int64(tail.count)
+                feed.update(written: written)
+                onProgress(written, expected)
+            } catch {
+                complete(.failure(error))
+                return
+            }
+        }
+        complete(.success(written))
+    }
+}
+
 // MARK: - 多音源下载/缓存 store(私人服务器 / Tidal / Deezer)
 //
 // 和 Qobuz 一样的边听三模式落点:下载进 Music 库 / 缓存进 Cache /
 // 纯流不存。索引按「音源:id」存,和 Qobuz 的索引分开文件,
 // 已下载标记互不干扰。手动下载按钮始终进库。
-// 例外:Deezer 文件加密必须下完解密才能播,纯流模式下到
+// 例外:Deezer 文件加密边下边解密 5% 起播,纯流模式下到
 // 临时目录播,不进库不进缓存索引,系统自动清理。
 
 @MainActor
@@ -476,9 +673,10 @@ final class MultiSourceStore: ObservableObject {
 
     /// 分段拼接建喂数通道;已过阈值立刻触发等着的回调
     private func makeFeed(key: String, partURL: URL,
-                          estimatedBytes: Int64) -> ProgressiveFeed {
+                          estimatedBytes: Int64,
+                          ext: String = "m4a") -> ProgressiveFeed {
         let feed = ProgressiveFeed(partURL: partURL,
-                                   estimatedBytes: estimatedBytes)
+                                   estimatedBytes: estimatedBytes, ext: ext)
         feeds[key] = feed
         feed.observe { [weak self, weak feed] in
             guard let feed, feed.isReady else { return }
@@ -617,32 +815,19 @@ final class MultiSourceStore: ObservableObject {
                                       estimatedBytes: Self.estimatedBytes(
                                           ext: ext, duration: job.track.duration))
             } else {
-                try await downloadFile(from: streamURL, to: dest, key: job.track.id,
-                                       estimatedBytes: Self.estimatedBytes(
-                                           ext: ext, duration: job.track.duration))
-            }
-            if needsDecrypt {
-                // Deezer 条纹加密:解密后才是能播的音频文件。
-                // 纯 Swift 解密几十 MB 不能在主线程跑(界面会冻住、
-                // 进度不动像卡死),丢后台线程。
-                guard let trackId = job.track.sourceId else {
-                    try? FileManager.default.removeItem(at: dest)
+                // 直链(私人服务器/Tidal BTS)与 Deezer 加密文件:
+                // 边下边写 .part,Deezer 边下边解密,写到约 5%
+                // 就通知播放引擎起播,不等整首下完
+                if needsDecrypt, job.track.sourceId == nil {
                     throw MultiSourceError.unplayable("Deezer 曲目缺 id")
                 }
-                let encSize = (try? FileManager.default.attributesOfItem(
-                    atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? 0
-                AppLog.log("Deezer", "开始解密 \(dest.lastPathComponent)(\(encSize)B)")
-                do {
-                    try await Task.detached(priority: .userInitiated) {
-                        try Blowfish.decryptDeezerFile(at: dest,
-                                                       trackId: trackId)
-                    }.value
-                    AppLog.log("Deezer", "解密完成,像音频=\(Self.looksLikeAudio(dest) ? "是" : "否")")
-                } catch {
-                    AppLog.error("Deezer", "解密失败:\(error.localizedDescription)")
-                    try? FileManager.default.removeItem(at: dest)
-                    throw MultiSourceError.unplayable(
-                        "Deezer 解密失败:\(error.localizedDescription)")
+                try await downloadFile(
+                    from: streamURL, to: dest, key: job.track.id,
+                    estimatedBytes: Self.estimatedBytes(
+                        ext: ext, duration: job.track.duration),
+                    decryptTrackId: needsDecrypt ? job.track.sourceId : nil)
+                if needsDecrypt {
+                    AppLog.log("Deezer", "边下边解密完成,像音频=\(Self.looksLikeAudio(dest) ? "是" : "否")")
                 }
             }
             // 校验真是音频文件:防把 404 错误页/没解开的加密文件存成歌
@@ -699,55 +884,44 @@ final class MultiSourceStore: ObservableObject {
         return Int64(duration * bytesPerSecond)
     }
 
+    /// 直链边下边写 .part(私人服务器/Tidal BTS/Deezer):
+    /// 数据一到就写盘(Deezer 先边下边解密),ProgressiveFeed
+    /// 写到约 5% 通知起播;下完改名落 dest。进度里程碑
+    /// 25/50/75/90;总长未知按估算,封顶 99%。
     private func downloadFile(from url: URL, to dest: URL, key: String,
-                              estimatedBytes: Int64 = 0) async throws {
-        AppLog.log("下载", "GET \(AppLog.url(url)) -> \(dest.lastPathComponent) 估算=\(estimatedBytes)B")
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let delegate = QDownloadDelegate()
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 20
-            config.timeoutIntervalForResource = 900
-            let session = URLSession(configuration: config,
-                                     delegate: delegate, delegateQueue: nil)
-            activeSession = session
-            // 看门狗状态(delegate 回调在后台队列,用锁保护)
-            let lock = NSLock()
-            var lastBytes: Int64 = 0
-            var lastProgressAt = Date()
-            var finished = false
-            var lastMilestone = 0 // 已记的进度里程碑(25/50/75/90)
-            func markFinished() -> Bool {
-                lock.lock(); defer { lock.unlock() }
-                if finished { return false }
-                finished = true
-                return true
-            }
-            let task = session.downloadTask(with: url)
-            delegate.onProgress = { [weak self] written, expected, _ in
-                lock.lock()
-                if written > lastBytes {
-                    lastBytes = written
-                    lastProgressAt = Date()
-                }
-                // 进度里程碑只记 25/50/75/90,别刷屏
-                let totalForLog = expected > 0 ? expected : estimatedBytes
-                var milestone = 0
-                if totalForLog > 0 {
-                    let pct = Int(Double(written) / Double(totalForLog) * 100)
-                    for mark in [25, 50, 75, 90] where pct >= mark && mark > lastMilestone {
-                        milestone = mark
+                              estimatedBytes: Int64 = 0,
+                              decryptTrackId: String? = nil) async throws {
+        AppLog.log("下载", "GET \(AppLog.url(url)) -> \(dest.lastPathComponent) 估算=\(estimatedBytes)B\(decryptTrackId != nil ? " 边下边解密" : "")")
+        let part = dest.appendingPathExtension("part")
+        let feed = makeFeed(key: key, partURL: part,
+                            estimatedBytes: estimatedBytes,
+                            ext: dest.pathExtension)
+        AppLog.log("下载", "直链边下边播阈值 \(feed.readyThreshold)B(估算 \(estimatedBytes)B)")
+        let decryptor = decryptTrackId.map { DeezerStreamDecryptor(trackId: $0) }
+        var lastMilestone = 0
+        let milestoneLock = NSLock()
+        let downloader = StreamingFileDownloader(
+            partURL: part, feed: feed,
+            transform: decryptor.map { d in { d.feed($0) } },
+            finishTransform: decryptor.map { d in { d.finish() } },
+            onProgress: { [weak self] written, expected in
+                let total = expected > 0 ? expected : estimatedBytes
+                if total > 0 {
+                    let pct = Int(Double(written) / Double(total) * 100)
+                    var milestone = 0
+                    milestoneLock.withLock {
+                        for mark in [25, 50, 75, 90]
+                        where pct >= mark && mark > lastMilestone {
+                            milestone = mark
+                        }
+                        if milestone > 0 { lastMilestone = milestone }
                     }
-                    if milestone > 0 { lastMilestone = milestone }
-                }
-                lock.unlock()
-                if milestone > 0 {
-                    AppLog.log("下载", "\(dest.lastPathComponent) 进度 \(milestone)%(\(written)/\(totalForLog)B)")
+                    if milestone > 0 {
+                        AppLog.log("下载", "\(dest.lastPathComponent) 进度 \(milestone)%(\(written)/\(total)B)")
+                    }
                 }
                 Task { @MainActor in
                     guard let self else { return }
-                    // expected<=0(CDN 没给总大小)时用估算值,
-                    // 封顶 99%,下完由上层置 100%
-                    let total = expected > 0 ? expected : estimatedBytes
                     guard total > 0 else {
                         self.fractions[key] = 0.01
                         return
@@ -755,46 +929,18 @@ final class MultiSourceStore: ObservableObject {
                     self.fractions[key] = min(
                         0.99, Double(written) / Double(total))
                 }
-            }
-            delegate.onFinish = { [weak self] location in
-                guard markFinished() else { return }
-                let size = (try? FileManager.default.attributesOfItem(
-                    atPath: location.path)[.size] as? NSNumber)?.int64Value ?? 0
-                AppLog.log("下载", "下完 \(dest.lastPathComponent)(\(size)B)")
-                do {
-                    try FileManager.default.moveItem(at: location, to: dest)
-                    Task { @MainActor in self?.activeSession = nil }
-                    cont.resume()
-                } catch {
-                    AppLog.error("下载", "搬文件失败 \(dest.lastPathComponent):\(error.localizedDescription)")
-                    Task { @MainActor in self?.activeSession = nil }
-                    cont.resume(throwing: error)
-                }
-            }
-            delegate.onError = { [weak self] error in
-                guard markFinished() else { return }
-                AppLog.error("下载", "下载出错 \(dest.lastPathComponent):\(error.localizedDescription)")
-                Task { @MainActor in self?.activeSession = nil }
-                cont.resume(throwing: error)
-            }
-            task.resume()
-            // 看门狗:每 5 秒查一次,25 秒无新字节就取消任务,
-            // onError 会以取消错误收尾 -> 上层失败提示/换源
-            Task.detached {
-                while true {
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    lock.lock()
-                    let done = finished
-                    let stalled = Date().timeIntervalSince(lastProgressAt) > 25
-                    lock.unlock()
-                    if done { return }
-                    if stalled {
-                        AppLog.warn("下载", "25 秒无新字节,看门狗取消 \(dest.lastPathComponent)")
-                        task.cancel()
-                        return
-                    }
-                }
-            }
+            })
+        do {
+            let total = try await downloader.download(from: url)
+            AppLog.log("下载", "下完 \(dest.lastPathComponent)(\(total)B)")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: part, to: dest)
+            feed.finish(destURL: dest, totalBytes: total)
+        } catch {
+            feed.fail()
+            try? FileManager.default.removeItem(at: part)
+            AppLog.error("下载", "下载出错 \(dest.lastPathComponent):\(error.localizedDescription)")
+            throw error
         }
     }
 
