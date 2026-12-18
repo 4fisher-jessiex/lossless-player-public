@@ -171,30 +171,55 @@ enum TidalService {
         request.timeoutInterval = 15
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse else { return nil }
-        return (http.statusCode, data)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                AppLog.error("Tidal", "GET \(path) 返回不是 HTTP 响应")
+                return nil
+            }
+            AppLog.log("Tidal", "GET \(path) -> HTTP \(http.statusCode)(\(data.count)B)")
+            return (http.statusCode, data)
+        } catch {
+            AppLog.error("Tidal", "GET \(path) 网络失败:\(error.localizedDescription)")
+            return nil
+        }
     }
 
     /// 测试连接:GET /v1/sessions 拿 userId/countryCode(顺手校验 token)
     static func validate(token: String) async -> (userId: String, countryCode: String)? {
+        AppLog.log("Tidal", "测试连接(/sessions)")
         guard let (status, data) = await get(path: "/sessions", query: [:], token: token),
-              status == 200, let dict = ExtraJSON.dict(data) else { return nil }
+              status == 200, let dict = ExtraJSON.dict(data) else {
+            AppLog.warn("Tidal", "测试连接失败")
+            return nil
+        }
         let userId = ExtraJSON.string(dict["userId"]) ?? ""
         let country = ExtraJSON.string(dict["countryCode"]) ?? ""
-        guard !country.isEmpty else { return nil }
+        guard !country.isEmpty else {
+            AppLog.warn("Tidal", "测试连接返回里没有 countryCode")
+            return nil
+        }
+        AppLog.log("Tidal", "测试连接成功,地区 \(country)")
         return (userId, country)
     }
 
     static func search(query: String) async -> [SourceTrack]? {
-        guard let creds = await credentials(), creds.isValid else { return nil }
+        guard let creds = await credentials(), creds.isValid else {
+            AppLog.warn("Tidal", "搜索跳过:没填 token")
+            return nil
+        }
+        AppLog.log("Tidal", "搜索「\(query)」地区 \(creds.countryCode)")
         guard let (status, data) = await get(
             path: "/search/tracks",
             query: ["query": query, "countryCode": creds.countryCode,
                     "limit": "20", "offset": "0"],
             token: creds.accessToken),
             status == 200, let dict = ExtraJSON.dict(data),
-            let items = dict["items"] as? [[String: Any]] else { return nil }
+            let items = dict["items"] as? [[String: Any]] else {
+            AppLog.warn("Tidal", "搜索失败或返回形状不对")
+            return nil
+        }
+        AppLog.log("Tidal", "搜索返回 \(items.count) 首")
         return items.compactMap { item in
             guard let id = ExtraJSON.string(item["id"]),
                   let title = ExtraJSON.string(item["title"]) else { return nil }
@@ -231,39 +256,63 @@ enum TidalService {
     static func streamURL(for track: Track) async throws -> (URL, String, String) {
         guard let creds = await credentials(), creds.isValid,
               let id = track.sourceId else {
+            AppLog.warn("Tidal", "取流跳过:没填 token 或曲目缺 id")
             throw MultiSourceError.unplayable("Tidal 还没填 token,去设置里填")
         }
+        AppLog.log("Tidal", "取流「\(track.title)」id=\(id) 地区 \(creds.countryCode)")
         for quality in ["LOSSLESS", "HI_RES_LOSSLESS", "HIGH"] {
+            AppLog.log("Tidal", "请求档位 \(quality)")
             guard let (status, data) = await get(
                 path: "/tracks/\(id)/playbackinfopostpaywall",
                 query: ["countryCode": creds.countryCode,
                         "audioquality": quality,
                         "playbackmode": "STREAM",
                         "assetpresentation": "FULL"],
-                token: creds.accessToken),
-                status == 200, let dict = ExtraJSON.dict(data) else { continue }
+                token: creds.accessToken) else {
+                AppLog.warn("Tidal", "档位 \(quality) 无响应,降档")
+                continue
+            }
+            guard status == 200, let dict = ExtraJSON.dict(data) else {
+                AppLog.warn("Tidal", "档位 \(quality) HTTP \(status) 或返回非 JSON,降档")
+                continue
+            }
             // 只给试听片段就当这档拿不到,继续降档/最终换源
             if let presentation = ExtraJSON.string(dict["assetPresentation"]),
-               presentation != "FULL" { continue }
+               presentation != "FULL" {
+                AppLog.warn("Tidal", "档位 \(quality) 只给试听(\(presentation)),降档")
+                continue
+            }
             guard let manifestB64 = ExtraJSON.string(dict["manifest"]),
-                  let manifestData = Data(base64Encoded: manifestB64) else { continue }
+                  let manifestData = Data(base64Encoded: manifestB64) else {
+                AppLog.warn("Tidal", "档位 \(quality) 返回里没有 manifest,降档")
+                continue
+            }
             let mime = (ExtraJSON.string(dict["manifestMimeType"]) ?? "")
                 .lowercased()
+            AppLog.log("Tidal", "档位 \(quality) manifestMimeType=\(mime.isEmpty ? "(空)" : mime)")
             // DASH 分段清单:AVPlayer 播不了也拼不成单文件,立刻降档
-            if mime.contains("dash") { continue }
+            if mime.contains("dash") {
+                AppLog.warn("Tidal", "档位 \(quality) 是 DASH 分段,AVPlayer 播不了,降档")
+                continue
+            }
             guard mime.contains("bts") || mime.contains("emu"),
                   let manifest = ExtraJSON.dict(manifestData),
                   let urls = manifest["urls"] as? [String],
                   !urls.isEmpty,
                   let first = urls.first, let url = URL(string: first),
                   first.hasPrefix("http")
-            else { continue } // 不是 BTS 直链:降一档再试
+            else {
+                AppLog.warn("Tidal", "档位 \(quality) manifest 不是 BTS 直链(mime=\(mime)),降档")
+                continue
+            } // 不是 BTS 直链:降一档再试
             let codec = (ExtraJSON.string(manifest["codecs"]) ?? "").lowercased()
             let manifestMime =
                 (ExtraJSON.string(manifest["mimeType"]) ?? "").lowercased()
+            AppLog.log("Tidal", "档位 \(quality) manifest codec=\(codec.isEmpty ? "(空)" : codec) mimeType=\(manifestMime.isEmpty ? "(空)" : manifestMime) urls=\(urls.count)")
             // FLAC 装在 MP4 容器里 AVPlayer 解不了(实机缓存 0% 卡死),
             // 这种也当拿不到,降档找裸 FLAC/AAC 直链
             if manifestMime.contains("mp4") && codec.contains("flac") {
+                AppLog.warn("Tidal", "档位 \(quality) 是 FLAC-in-MP4,AVPlayer 解不了,降档")
                 continue
             }
             let isFLAC = codec.contains("flac")
@@ -274,8 +323,10 @@ enum TidalService {
             case "LOSSLESS": label = "Tidal · FLAC"
             default: label = "Tidal · AAC 320k"
             }
+            AppLog.log("Tidal", "取流成功 \(label) ext=\(isFLAC ? "flac" : "m4a") \(AppLog.url(url))")
             return (url, label, isFLAC ? "flac" : "m4a")
         }
+        AppLog.error("Tidal", "三档全拿不到播放地址(token 过期/没会员/地区限制?)")
         throw MultiSourceError.unplayable(
             "Tidal 拿不到播放地址(token 过期、没会员或地区限制)")
     }
@@ -309,6 +360,7 @@ actor DeezerSession {
     /// 不再所有失败都吞成 nil 显示缓存 0%。
     func info(arl: String) async throws -> Info {
         if let checkForm, let licenseToken, let userId {
+            AppLog.log("Deezer", "会话缓存命中,无损权限=\(canLossless ? "有" : "无")")
             return Info(checkForm: checkForm, licenseToken: licenseToken,
                         canLossless: canLossless, userId: userId)
         }
@@ -318,16 +370,19 @@ actor DeezerSession {
         guard let results = dict["results"] as? [String: Any],
               let form = ExtraJSON.string(results["checkForm"]),
               let user = results["USER"] as? [String: Any] else {
+            AppLog.error("Deezer", "getUserData 返回里没有 checkForm/USER")
             throw MultiSourceError.unplayable(
                 "Deezer 登录校验失败:返回里没有 checkForm,ARL 可能不对")
         }
         let uid = ExtraJSON.string(user["USER_ID"]) ?? "0"
         guard uid != "0" else {
+            AppLog.error("Deezer", "getUserData USER_ID=0,ARL 无效或过期")
             throw MultiSourceError.unplayable(
                 "Deezer ARL 无效或过期,重新填一下")
         }
         guard let options = user["OPTIONS"] as? [String: Any],
               let license = ExtraJSON.string(options["license_token"]) else {
+            AppLog.error("Deezer", "getUserData 没有 license_token(可能不是 Premium)")
             throw MultiSourceError.unplayable(
                 "Deezer 登录校验失败:账号没有 license_token(可能不是 Premium)")
         }
@@ -338,6 +393,7 @@ actor DeezerSession {
         licenseToken = license
         canLossless = lossless
         userId = uid
+        AppLog.log("Deezer", "登录校验成功,无损权限=\(lossless ? "有" : "无")")
         return Info(checkForm: form, licenseToken: license,
                     canLossless: lossless, userId: uid)
     }
@@ -373,21 +429,25 @@ enum DeezerService {
         request.setValue(MultiSourceService.browserUA,
                          forHTTPHeaderField: "User-Agent")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        AppLog.log("Deezer", "\(step) 请求 method=\(method)")
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
             let timedOut = (error as? URLError)?.code == .timedOut
+            AppLog.error("Deezer", "\(step)\(timedOut ? "超时" : "网络失败"):\(error.localizedDescription)")
             throw MultiSourceError.unplayable(
                 timedOut ? "\(step)超时(15 秒没响应),检查网络/代理"
                          : "\(step)网络失败:\(error.localizedDescription)")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        AppLog.log("Deezer", "\(step) -> HTTP \(status)(\(data.count)B)")
         guard status == 200 else {
             throw MultiSourceError.unplayable("\(step)失败:HTTP \(status)")
         }
         guard let dict = ExtraJSON.dict(data) else {
+            AppLog.error("Deezer", "\(step)返回不是 JSON")
             throw MultiSourceError.unplayable("\(step)失败:返回不是 JSON")
         }
         // gw-light 业务错误在 error 字段(空数组/空字典算没错)
@@ -396,6 +456,7 @@ enum DeezerService {
                 || (gwError as? [Any])?.isEmpty == false
                 || (gwError as? String).map { !$0.isEmpty } == true
             if hasError {
+                AppLog.error("Deezer", "\(step)gw error 字段非空(ARL 过期或请求被拒)")
                 throw MultiSourceError.unplayable(
                     "\(step)失败:Deezer 返回错误(ARL 过期或请求被拒)")
             }
@@ -405,23 +466,38 @@ enum DeezerService {
 
     /// 测试 ARL:返回用户 id,无效返回 nil
     static func validate(arl: String) async -> String? {
+        AppLog.log("Deezer", "测试 ARL")
         await DeezerSession.shared.reset()
-        return try? await DeezerSession.shared.info(arl: arl).userId
+        let uid = try? await DeezerSession.shared.info(arl: arl).userId
+        AppLog.log("Deezer", "测试 ARL 结果:\(uid == nil ? "失败" : "成功")")
+        return uid
     }
 
     /// 搜索走公开接口(免登录);分区只在填了 ARL 后出现
     static func search(query: String) async -> [SourceTrack]? {
-        guard await arl() != nil else { return nil }
+        guard await arl() != nil else {
+            AppLog.warn("Deezer", "搜索跳过:没填 ARL")
+            return nil
+        }
+        AppLog.log("Deezer", "搜索「\(query)」")
         var comps = URLComponents(string: "https://api.deezer.com/search")!
         comps.queryItems = [URLQueryItem(name: "q", value: query),
                             URLQueryItem(name: "limit", value: "20")]
         guard let url = comps.url else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
+        guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+            AppLog.error("Deezer", "搜索网络失败")
+            return nil
+        }
+        let searchStatus = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard searchStatus == 200,
               let dict = ExtraJSON.dict(data),
-              let items = dict["data"] as? [[String: Any]] else { return nil }
+              let items = dict["data"] as? [[String: Any]] else {
+            AppLog.warn("Deezer", "搜索 HTTP \(searchStatus) 或返回形状不对")
+            return nil
+        }
+        AppLog.log("Deezer", "搜索返回 \(items.count) 首")
         return items.compactMap { item in
             guard let id = ExtraJSON.string(item["id"]),
                   let title = ExtraJSON.string(item["title"]) else { return nil }
@@ -457,14 +533,17 @@ enum DeezerService {
     /// 时整单报错)就逐档降:MP3_320 -> MP3_128 单独再要。
     static func downloadInfo(for track: Track) async throws -> DownloadInfo {
         guard let arl = await arl(), let id = track.sourceId else {
+            AppLog.warn("Deezer", "取下载地址跳过:没填 ARL 或曲目缺 id")
             throw MultiSourceError.unplayable("Deezer 还没填 ARL,去设置里填")
         }
+        AppLog.log("Deezer", "取下载地址「\(track.title)」id=\(id)")
         let session = try await DeezerSession.shared.info(arl: arl)
         let songDict = try await gwLight(
             method: "song.getData", apiToken: session.checkForm, arl: arl,
             body: ["sng_id": Int(id) ?? id],
             step: "Deezer 取歌曲凭证(song.getData)")
         guard let results = songDict["results"] as? [String: Any] else {
+            AppLog.error("Deezer", "song.getData 返回里没有 results")
             throw MultiSourceError.unplayable(
                 "Deezer 取歌曲凭证失败:返回里没有 results")
         }
@@ -473,22 +552,28 @@ enum DeezerService {
             ?? (results["DATA"] as? [String: Any])
                 .flatMap { ExtraJSON.string($0["TRACK_TOKEN"]) }
         guard let trackToken else {
+            AppLog.error("Deezer", "song.getData 没有 TRACK_TOKEN(地区限制或已下架)")
             throw MultiSourceError.unplayable(
                 "Deezer 取歌曲凭证失败:没有 TRACK_TOKEN(地区限制或已下架)")
         }
+        AppLog.log("Deezer", "拿到 TRACK_TOKEN,开始 get_url 逐档要")
         var lastError = "Deezer 拿下载地址失败"
         for formats in [["FLAC", "MP3_320", "MP3_128"],
                         ["MP3_320", "MP3_128"], ["MP3_128"]] {
             do {
-                return try await mediaURL(licenseToken: session.licenseToken,
-                                          trackToken: trackToken,
-                                          formats: formats)
+                let info = try await mediaURL(licenseToken: session.licenseToken,
+                                              trackToken: trackToken,
+                                              formats: formats)
+                AppLog.log("Deezer", "下载地址成功 format=\(info.format) \(AppLog.url(info.url))")
+                return info
             } catch let error as MultiSourceError {
                 if case .unplayable(let message) = error {
                     lastError = message
+                    AppLog.warn("Deezer", "要 \(formats.joined(separator: "/")) 失败:\(message)")
                 }
             }
         }
+        AppLog.error("Deezer", "get_url 三档全失败:\(lastError)")
         throw MultiSourceError.unplayable(lastError)
     }
 
@@ -515,28 +600,33 @@ enum DeezerService {
                          forHTTPHeaderField: "User-Agent")
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         let step = "Deezer 拿下载地址(get_url \(formats.first ?? ""))"
+        AppLog.log("Deezer", "\(step) 请求 formats=\(formats.joined(separator: "/"))")
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
             let timedOut = (error as? URLError)?.code == .timedOut
+            AppLog.error("Deezer", "\(step)\(timedOut ? "超时" : "网络失败"):\(error.localizedDescription)")
             throw MultiSourceError.unplayable(
                 timedOut ? "\(step)超时(15 秒没响应),检查网络/代理"
                          : "\(step)网络失败:\(error.localizedDescription)")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        AppLog.log("Deezer", "\(step) -> HTTP \(status)(\(data.count)B)")
         guard status == 200 else {
             throw MultiSourceError.unplayable("\(step)失败:HTTP \(status)")
         }
         guard let dict = ExtraJSON.dict(data),
               let first = (dict["data"] as? [[String: Any]])?.first else {
+            AppLog.error("Deezer", "\(step)返回里没有 data")
             throw MultiSourceError.unplayable(
                 "\(step)失败:返回里没有 data")
         }
         if let errors = first["errors"] as? [[String: Any]], !errors.isEmpty {
             let code = errors.first
                 .flatMap { ExtraJSON.int($0["code"]) } ?? 0
+            AppLog.warn("Deezer", "\(step)被拒,错误码 \(code)")
             // 2002 = 地区/版权限制;其余多半是没对应音质权限,上层降档
             throw MultiSourceError.unplayable(
                 code == 2002
@@ -549,6 +639,7 @@ enum DeezerService {
                   .flatMap({ ExtraJSON.string($0["url"]) }),
               urlString.hasPrefix("http"),
               let url = URL(string: urlString) else {
+            AppLog.error("Deezer", "\(step)返回里没有下载链接")
             throw MultiSourceError.unplayable(
                 "\(step)失败:返回里没有下载链接")
         }
