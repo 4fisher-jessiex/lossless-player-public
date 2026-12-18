@@ -1,12 +1,13 @@
 import Foundation
 import SwiftUI
 
-// MARK: - 私人服务器音源 + QQ 榜单请求
+// MARK: - 私人服务器 / Tidal / Deezer 音源 + QQ 榜单请求
 //
-// 在线音源只保留两家:私人服务器(Subsonic,自己的歌,优先)
-// 和 Qobuz(无损,见 QobuzService)。网易云/QQ/酷狗/咪咕的
-// 搜索、播放、换源已全部删除;QQ 音乐只在发现页保留榜单
-// 列表,点歌走私人服务器->Qobuz 匹配播放。
+// 在线音源:私人服务器(Subsonic,自己的歌)与 Qobuz(见
+// QobuzService)按音源优先级排,其后 Tidal、Deezer(见
+// ExtraSources,填自己账号凭证才出现)。网易云/QQ/酷狗/咪咕
+// 已全部删除;QQ 音乐只在发现页保留榜单列表,点歌按兜底链
+// 匹配播放。Spotify 不加。
 // 歌词/封面补全来源(LRCLIB/网易云/QQ 歌词接口,见
 // MetadataMatcher)不算音源,保留不动,但不再带任何登录 cookie。
 
@@ -73,7 +74,7 @@ struct SourceTrack: Identifiable {
 }
 
 enum MultiSourceError: Error {
-    /// 本音源播不了(播放引擎会自动换另一家:私人服务器<->Qobuz)
+    /// 本音源播不了(播放引擎会按兜底链自动换下一家)
     case unplayable(String)
     case network
 }
@@ -107,26 +108,33 @@ enum MultiSourceService {
         return request
     }
 
-    // MARK: 搜索(只剩私人服务器;失败返回 nil,界面静默隐藏该区)
+    // MARK: 搜索(失败返回 nil,界面静默隐藏该区)
 
     static func search(_ source: TrackSource, query: String) async -> [SourceTrack]? {
         switch source {
         case .subsonic: return await SubsonicService.search(query: query)
+        case .tidal: return await TidalService.search(query: query)
+        case .deezer: return await DeezerService.search(query: query)
         case .local, .qobuz: return nil
         }
     }
 
-    /// 换源兜底用:在私人服务器搜同名同歌手,挑最像的一首。
+    /// 换源兜底用:在指定音源搜同名同歌手,挑最像的一首。
     /// 分数门槛和 Qobuz 匹配一致(歌名至少像、总分过线),
-    /// 宁可说没找到,也不乱播错歌。服务器没配置直接跳过;
-    /// 配置了但连不上时短超时(6 秒),免得每首榜单歌都白等。
+    /// 宁可说没找到,也不乱播错歌。没配置/没填凭证的家
+    /// 搜索直接返回 nil 跳过;私人服务器连不上时短超时
+    /// (6 秒),免得每首榜单歌都白等。
     static func resolveMatch(source: TrackSource, title: String,
                              artist: String) async -> SourceTrack? {
-        guard source == .subsonic else { return nil }
+        guard source.isMultiSource else { return nil }
         let query = "\(title) \(artist)".trimmingCharacters(in: .whitespaces)
-        guard let results = await SubsonicService.search(query: query,
-                                                         timeout: 6),
-              !results.isEmpty else { return nil }
+        let results: [SourceTrack]?
+        if source == .subsonic {
+            results = await SubsonicService.search(query: query, timeout: 6)
+        } else {
+            results = await search(source, query: query)
+        }
+        guard let results, !results.isEmpty else { return nil }
         var best: (item: SourceTrack, score: Int)?
         for item in results {
             let titleScore = QobuzDownloader.nameScore(item.title, title)
@@ -144,12 +152,32 @@ enum MultiSourceService {
 
     // MARK: 播放地址(流播和下载共用;拿不到抛 unplayable)
 
-    /// 返回 (播放地址, 实际音质文字, 文件扩展名)
+    /// 返回 (播放地址, 实际音质文字, 文件扩展名)。
+    /// Deezer 文件是加密的,没有可直接流播的地址:抛错让
+    /// 播放引擎等下载解密完播本地(纯流模式下到临时目录)。
     static func streamURL(for track: Track) async throws -> (URL, String, String) {
         switch track.effectiveSource {
         case .subsonic: return try await SubsonicService.streamURL(for: track)
+        case .tidal: return try await TidalService.streamURL(for: track)
+        case .deezer:
+            throw MultiSourceError.unplayable("Deezer 需下载解密后播放")
         case .local, .qobuz:
-            throw MultiSourceError.unplayable("不是私人服务器曲目")
+            throw MultiSourceError.unplayable("不是多音源曲目")
+        }
+    }
+
+    /// 下载计划:(下载地址, 扩展名, 是否 Deezer 加密文件需解密)
+    static func downloadPlan(for track: Track) async throws
+        -> (URL, String, Bool) {
+        switch track.effectiveSource {
+        case .deezer:
+            let info = try await DeezerService.downloadInfo(for: track)
+            return (info.url, info.ext, true)
+        case .subsonic, .tidal:
+            let (url, _, ext) = try await streamURL(for: track)
+            return (url, ext, false)
+        case .local, .qobuz:
+            throw MultiSourceError.unplayable("不是多音源曲目")
         }
     }
 
@@ -160,17 +188,20 @@ enum MultiSourceService {
         case .subsonic:
             // 服务器自带歌词(同步歌词优先),没有靠联网补全
             return await SubsonicService.lyrics(for: track)
-        case .local, .qobuz:
+        case .local, .qobuz, .tidal, .deezer:
+            // Tidal/Deezer 不取歌词,靠联网补全(MetadataMatcher)
             return nil
         }
     }
 }
 
-// MARK: - 私人服务器下载/缓存 store
+// MARK: - 多音源下载/缓存 store(私人服务器 / Tidal / Deezer)
 //
 // 和 Qobuz 一样的边听三模式落点:下载进 Music 库 / 缓存进 Cache /
-// 纯流不存。索引按「subsonic:id」存,和 Qobuz 的索引分开文件,
+// 纯流不存。索引按「音源:id」存,和 Qobuz 的索引分开文件,
 // 已下载标记互不干扰。手动下载按钮始终进库。
+// 例外:Deezer 文件加密必须下完解密才能播,纯流模式下到
+// 临时目录播,不进库不进缓存索引,系统自动清理。
 
 @MainActor
 final class MultiSourceStore: ObservableObject {
@@ -187,6 +218,8 @@ final class MultiSourceStore: ObservableObject {
     private struct Job {
         let track: Track
         let cacheOnly: Bool
+        /// Deezer 纯流模式:下到临时目录解密播放,不落索引
+        var tempOnly: Bool = false
     }
     private var pending: [Job] = []
     private var isProcessing = false
@@ -273,7 +306,7 @@ final class MultiSourceStore: ObservableObject {
         return state == .pending ? 0 : (fractions[key] ?? 0)
     }
 
-    /// 清缓存时清掉私人服务器缓存索引(文件由 Qobuz 层统一删 Cache 目录)
+    /// 清缓存时清掉多音源缓存索引(文件由 Qobuz 层统一删 Cache 目录)
     func clearCacheIndex() {
         cachedFiles = [:]
         saveIndex(cachedFiles, to: cachedIndexURL)
@@ -288,7 +321,14 @@ final class MultiSourceStore: ObservableObject {
             completion(local)
             return
         }
-        guard mode != .streamOnly else { return }
+        if mode == .streamOnly {
+            // 只有 Deezer 需要下完解密才能播:下到临时目录
+            guard track.effectiveSource == .deezer else { return }
+            handlers[key, default: []].append(completion)
+            enqueue(Job(track: track, cacheOnly: true, tempOnly: true),
+                    priority: priority)
+            return
+        }
         handlers[key, default: []].append(completion)
         enqueue(Job(track: track, cacheOnly: mode == .cache), priority: priority)
     }
@@ -329,7 +369,9 @@ final class MultiSourceStore: ObservableObject {
             states[key] = .downloading
             do {
                 let dest = try await download(job)
-                record(key: key, fileURL: dest, cacheOnly: job.cacheOnly)
+                if !job.tempOnly {
+                    record(key: key, fileURL: dest, cacheOnly: job.cacheOnly)
+                }
                 states[key] = .done
                 fractions[key] = 1
                 if !job.cacheOnly {
@@ -342,8 +384,8 @@ final class MultiSourceStore: ObservableObject {
                 fireHandlers(key: key, url: nil)
                 if !hadHandlers {
                     // 手动下载失败才弹提示;边听缓存失败由播放引擎处理
-                    errorMessage = "「\(job.track.title)」从私人服务器下不下来,"
-                        + "检查服务器开着没、网络通不通。"
+                    errorMessage = "「\(job.track.title)」从\(job.track.effectiveSource.label)下不下来,"
+                        + "检查账号凭证、网络通不通。"
                 }
             }
         }
@@ -356,12 +398,23 @@ final class MultiSourceStore: ObservableObject {
     }
 
     private func download(_ job: Job) async throws -> URL {
-        let (streamURL, _, ext) = try await MultiSourceService.streamURL(for: job.track)
-        let folder = job.cacheOnly ? cacheURL : musicURL
+        let (streamURL, ext, needsDecrypt) =
+            try await MultiSourceService.downloadPlan(for: job.track)
+        let folder = job.tempOnly
+            ? FileManager.default.temporaryDirectory
+            : (job.cacheOnly ? cacheURL : musicURL)
         let name = "\(clean(job.track.artist)) - \(clean(job.track.title)).\(ext)"
         let dest = folder.appendingPathComponent(name)
         if !FileManager.default.fileExists(atPath: dest.path) {
             try await downloadFile(from: streamURL, to: dest, key: job.track.id)
+            if needsDecrypt {
+                // Deezer 条纹加密:解密后才是能播的音频文件
+                guard let trackId = job.track.sourceId else {
+                    try? FileManager.default.removeItem(at: dest)
+                    throw MultiSourceError.unplayable("Deezer 曲目缺 id")
+                }
+                try Blowfish.decryptDeezerFile(at: dest, trackId: trackId)
+            }
             // 校验真是音频文件:防把 404 错误页存成歌
             guard Self.looksLikeAudio(dest) else {
                 try? FileManager.default.removeItem(at: dest)
@@ -434,9 +487,9 @@ final class MultiSourceStore: ObservableObject {
     }
 }
 
-// MARK: - 私人服务器搜索结果行
+// MARK: - 多音源搜索结果行
 
-/// 私人服务器搜索结果行:封面 + 歌名歌手 + 音质标签 + 下载按钮。
+/// 搜索结果行:封面 + 歌名歌手 + 音质标签 + 下载按钮。
 /// 点行边下边播(整区成队列),右侧按钮单独下载进库。
 struct SourceTrackRow: View {
     @EnvironmentObject var player: PlayerEngine
