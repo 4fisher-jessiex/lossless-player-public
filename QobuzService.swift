@@ -51,7 +51,17 @@ struct QFileURLResponse: Decodable {
 }
 
 struct QPerformer: Decodable {
+    let id: String?
     let name: String?
+
+    enum CodingKeys: String, CodingKey { case id, name }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let i = try? c.decode(Int.self, forKey: .id) { id = String(i) }
+        else { id = try? c.decode(String.self, forKey: .id) }
+        name = try? c.decode(String.self, forKey: .name)
+    }
+    init(name: String?) { id = nil; self.name = name }
 }
 
 /// 专辑封面图:Qobuz 返回 small/large/thumbnail 三档
@@ -102,7 +112,18 @@ struct QTrackList: Decodable {
 }
 
 struct QArtist: Decodable {
+    let id: String?
     let name: String?
+    let image: QImage?
+
+    enum CodingKeys: String, CodingKey { case id, name, image }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let i = try? c.decode(Int.self, forKey: .id) { id = String(i) }
+        else { id = try? c.decode(String.self, forKey: .id) }
+        name = try? c.decode(String.self, forKey: .name)
+        image = try? c.decode(QImage.self, forKey: .image)
+    }
 }
 
 struct QAlbum: Decodable {
@@ -186,14 +207,18 @@ struct QSearchArtistItem: Decodable, Identifiable {
     let id: String
     let name: String?
     let albumsCount: Int?
+    let image: QImage?
 
-    enum CodingKeys: String, CodingKey { case id, name, albumsCount = "albums_count" }
+    enum CodingKeys: String, CodingKey {
+        case id, name, albumsCount = "albums_count", image
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if let i = try? c.decode(Int.self, forKey: .id) { id = String(i) }
         else { id = try c.decode(String.self, forKey: .id) }
         name = try? c.decode(String.self, forKey: .name)
         albumsCount = try? c.decode(Int.self, forKey: .albumsCount)
+        image = try? c.decode(QImage.self, forKey: .image)
     }
 }
 
@@ -243,14 +268,16 @@ struct QPlaylistSearchResponse: Decodable {
 struct QArtistDetail: Decodable {
     let id: String
     let name: String?
+    let image: QImage?
     let albums: QSearchItems<QSearchAlbumItem>?
 
-    enum CodingKeys: String, CodingKey { case id, name, albums }
+    enum CodingKeys: String, CodingKey { case id, name, image, albums }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if let i = try? c.decode(Int.self, forKey: .id) { id = String(i) }
         else { id = try c.decode(String.self, forKey: .id) }
         name = try? c.decode(String.self, forKey: .name)
+        image = try? c.decode(QImage.self, forKey: .image)
         albums = try? c.decode(QSearchItems<QSearchAlbumItem>.self, forKey: .albums)
     }
 }
@@ -1694,6 +1721,109 @@ final class QobuzDownloader: ObservableObject {
         }.map { $0.element }
         AppLog.log("Qobuz", "中文歌单搜到 \(sorted.count) 张")
         return Array(sorted.prefix(20))
+    }
+
+
+    // MARK: 歌手页 / 专辑栏 / 歌手栏(失败返回空,界面静默隐藏)
+
+    func searchArtistsOnly(query: String) async -> [QSearchArtistItem] {
+        guard let token = try? requireToken() else { return [] }
+        let items = (try? await QobuzAPI.searchArtists(
+            query: query, appId: appId, token: token)) ?? []
+        return dedupById(items)
+    }
+
+    func searchAlbumsOnly(query: String) async -> [QSearchAlbumItem] {
+        guard let token = try? requireToken() else { return [] }
+        let items = (try? await QobuzAPI.searchAlbums(
+            query: query, appId: appId, token: token)) ?? []
+        return dedupById(items)
+    }
+
+    func searchPlaylistsOnly(query: String) async -> [QSearchPlaylistItem] {
+        guard let token = try? requireToken() else { return [] }
+        let items = (try? await QobuzAPI.searchPlaylists(
+            query: query, appId: appId, token: token)) ?? []
+        return dedupById(items)
+    }
+
+    /// 歌手热门歌曲:按歌手名搜歌,只留演唱者对得上的,
+    /// 搜索相关性顺序即热门顺序
+    func artistTopTracks(name: String) async -> [QSearchTrackItem] {
+        let items = await searchTracksOnly(query: name) ?? []
+        let matched = items.filter {
+            ArtistMatch.score($0.performer?.name ?? "", name) >= 2
+        }
+        AppLog.log("Qobuz", "歌手「\(name)」热门歌曲 \(matched.count) 首")
+        return Array(matched.prefix(20))
+    }
+
+    /// 歌手专辑:有 id 直接拉详情;没有先按名解析歌手,
+    /// 再不行退回搜专辑筛歌手
+    func artistAlbums(name: String,
+                      artistId: String?) async -> [QSearchAlbumItem] {
+        var resolvedId = artistId
+        if resolvedId == nil {
+            let artists = await searchArtistsOnly(query: name)
+            resolvedId = artists.max {
+                ArtistMatch.score($0.name ?? "", name)
+                    < ArtistMatch.score($1.name ?? "", name)
+            }.flatMap {
+                ArtistMatch.score($0.name ?? "", name) >= 2 ? $0.id : nil
+            }
+        }
+        if let resolvedId, let detail = await loadArtist(artistId: resolvedId),
+           let albums = detail.albums?.items, !albums.isEmpty {
+            AppLog.log("Qobuz", "歌手「\(name)」专辑 \(albums.count) 张")
+            return dedupById(albums)
+        }
+        let searched = await searchAlbumsOnly(query: name).filter {
+            ArtistMatch.score($0.artist?.name ?? "", name) >= 2
+        }
+        return Array(searched.prefix(20))
+    }
+
+    /// 相关歌单:按歌手名搜歌单,标题/创建者带歌手名的排前面
+    func artistRelatedPlaylists(name: String) async -> [QSearchPlaylistItem] {
+        let items = await searchPlaylistsOnly(query: name)
+        let scored = items.map {
+            (item: $0, score: max(
+                ArtistMatch.score($0.name ?? "", name),
+                ArtistMatch.score($0.owner?.name ?? "", name)))
+        }
+        let related = scored.filter { $0.score >= 1 }
+        let pool = related.isEmpty ? scored : related
+        let sorted = pool.enumerated().sorted {
+            $0.element.score == $1.element.score
+                ? $0.offset < $1.offset
+                : $0.element.score > $1.element.score
+        }.map { $0.element.item }
+        AppLog.log("Qobuz", "歌手「\(name)」相关歌单 \(sorted.count) 张")
+        return Array(sorted.prefix(20))
+    }
+
+    /// 热门歌手:官方热门/新专辑的歌手去重(没有单独的
+    /// 热门歌手接口,用官方推荐专辑反推,顺序即热度)
+    func hotArtists() async -> [ArtistCardItem] {
+        async let hot = featuredAlbums(type: "most-streamed")
+        async let fresh = featuredAlbums(type: "new-releases")
+        let albums = await hot + fresh
+        var seen: Set<String> = []
+        var result: [ArtistCardItem] = []
+        for album in albums {
+            guard let artist = album.artist,
+                  let name = artist.name, !name.isEmpty else { continue }
+            let key = ArtistMatch.normalize(name)
+            guard seen.insert(key).inserted else { continue }
+            result.append(ArtistCardItem(
+                id: "qobuz-artist:\(artist.id ?? key)",
+                name: qHans(name), subtitle: "Qobuz 热门",
+                coverURL: artist.image?.bestURL ?? album.image?.bestURL,
+                source: .qobuz, qobuzArtistId: artist.id))
+            if result.count >= 20 { break }
+        }
+        AppLog.log("Qobuz", "热门歌手 \(result.count) 位")
+        return result
     }
 
     /// 搜索结果点单曲:直接下这一首到 Music 根目录
