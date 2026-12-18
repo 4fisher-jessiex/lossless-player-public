@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var showNowPlaying = false
     @State private var selectedTab = 0
     @State private var rescanTask: Task<Void, Never>?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         tabView
@@ -49,6 +50,12 @@ struct ContentView: View {
         }
         .onChange(of: multi.downloadFinishedCount) { _, _ in
             scheduleRescan()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // 从「文件」App 拷完歌回来:自动重扫,不用手动导入
+            if phase == .active {
+                Task { await library.rescan() }
+            }
         }
     }
 
@@ -423,6 +430,47 @@ struct SongListView: View {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         }
+        // 中文板块排最前:官方推荐多英文,华语单先露脸
+        if !discover.qobuzChinese.isEmpty {
+            discoverHeader("中文歌单", "Qobuz 华语精选", section: .qobuzChinese)
+            DiscoverPlaylistRow(playlists: discover.qobuzChinese)
+                .discoverRowStyle()
+        }
+        if !discover.tidalChinese.isEmpty {
+            discoverHeader("中文歌单", "Tidal 华语精选", section: .tidalChinese)
+            DiscoverSourcePlaylistRow(items: discover.tidalChinese.map {
+                playlist in
+                DiscoverSourcePlaylistRow.Item(
+                    id: "tidal-cn:\(playlist.id)",
+                    title: playlist.title,
+                    subtitle: playlist.subtitle,
+                    coverURL: playlist.coverURL,
+                    loadTracks: {
+                        await TidalService.playlistTracks(uuid: playlist.id)
+                    })
+            })
+            .discoverRowStyle()
+        }
+        if !discover.deezerChinese.isEmpty {
+            discoverHeader("中文歌单", "Deezer 华语精选", section: .deezerChinese)
+            DiscoverSourcePlaylistRow(items: discover.deezerChinese.map {
+                playlist in
+                DiscoverSourcePlaylistRow.Item(
+                    id: "deezer-cn:\(playlist.id)",
+                    title: playlist.title,
+                    subtitle: playlist.subtitle,
+                    coverURL: playlist.coverURL,
+                    loadTracks: {
+                        await DeezerService.playlistTracks(id: playlist.id)
+                    })
+            })
+            .discoverRowStyle()
+        }
+        if !discover.privateChinese.isEmpty {
+            discoverHeader("华语专辑", "私人服务器", section: .privateChinese)
+            DiscoverPrivateAlbumRow(albums: discover.privateChinese)
+                .discoverRowStyle()
+        }
         if !discover.privateNewest.isEmpty {
             discoverHeader("最新入库", "私人服务器", section: .privateNewest)
             DiscoverPrivateAlbumRow(albums: discover.privateNewest)
@@ -652,7 +700,7 @@ struct SongListView: View {
             Text("还没有本地歌曲")
                 .font(.headline)
                 .foregroundStyle(Color(.label))
-            Text("点右上角 + 导入音乐文件(FLAC / MP3 / APE / DSD 等都行),\n或在「文件」App 里把歌拷进本 App 的 Music 文件夹。\n也可以直接搜歌、点上面的榜单边听边下。")
+            Text("本地音乐自动读取:在「文件」App 里把歌拷进\n本 App 的 Music 文件夹,回来就会自动出现。\n也可以直接搜歌、点上面的歌单边听边下,\n下载进库的歌自动进这里。")
                 .font(.subheadline)
                 .foregroundStyle(Color(.secondaryLabel))
                 .multilineTextAlignment(.center)
