@@ -12,11 +12,11 @@ import SwiftUI
 //   封面 getCoverArt(走现有 CoverCache)、歌词 getLyricsBySongId/
 //   getLyrics(没有就靠联网补全)。
 // - 播放/下载走 stream 接口 format=raw,拿原始文件不转码(FLAC 原样)。
-// - 作为 TrackSource.subsonic 接入现有多音源管线:边听三模式
+// - 作为 TrackSource.subsonic 接入边下边播管线:边听三模式
 //   (下载进库/缓存/纯流)、队列混排、已下载标记(subsonic:id)
-//   全部复用 MultiSourceStore。私人服务器不进自动换源兜底链
-//   (不拿自己曲库去匹配榜单歌);但服务器连不上播不了时,
-//   会走现有兜底去 Qobuz/网易云等其他音源找同名歌。
+//   全部复用 MultiSourceStore。私人服务器是换源兜底链第一家:
+//   榜单/Qobuz 歌播不了或待匹配时先来服务器搜同名同歌手,
+//   没有就跳过换 Qobuz;服务器歌播不了时也换 Qobuz。
 
 /// 服务器配置(地址/用户名/密码,存钥匙串)
 struct SubsonicConfig: Equatable {
@@ -178,11 +178,12 @@ enum SubsonicService {
 
     /// 调接口拿 subsonic-response 字典;失败抛 SubsonicError
     static func call(config: SubsonicConfig, endpoint: String,
-                     params: [String: String] = [:]) async throws -> [String: Any] {
+                     params: [String: String] = [:],
+                     timeout: TimeInterval = 15) async throws -> [String: Any] {
         guard let url = apiURL(config: config, endpoint: endpoint, params: params)
         else { throw SubsonicError.badURL }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        request.timeoutInterval = timeout
         let data: Data
         do {
             let (body, response) = try await URLSession.shared.data(for: request)
@@ -225,13 +226,16 @@ enum SubsonicService {
 
     // MARK: 搜索 / 浏览
 
-    /// search3 搜歌;失败返回 nil(搜索区静默隐藏,和多音源一致)
-    static func search(query: String) async -> [SourceTrack]? {
+    /// search3 搜歌;失败返回 nil(搜索区静默隐藏)。
+    /// 换源匹配时传短超时,服务器连不上不拖住换 Qobuz。
+    static func search(query: String,
+                       timeout: TimeInterval = 15) async -> [SourceTrack]? {
         guard let config = await currentConfig(), config.isValid else { return nil }
         guard let resp = try? await call(
             config: config, endpoint: "search3.view",
             params: ["query": query, "songCount": "50",
-                     "artistCount": "0", "albumCount": "0"]),
+                     "artistCount": "0", "albumCount": "0"],
+            timeout: timeout),
               let result = resp["searchResult3"] as? [String: Any] else {
             return nil
         }
@@ -319,7 +323,7 @@ enum SubsonicService {
     // MARK: 播放地址 / 歌词
 
     /// stream 接口 format=raw:原始文件不转码(FLAC 原样)。
-    /// 返回 (地址, 音质文字, 扩展名),和多音源 streamURL 同形状
+    /// 返回 (地址, 音质文字, 扩展名),和 MultiSourceService.streamURL 同形状
     static func streamURL(for track: Track) async throws -> (URL, String, String) {
         guard let config = await currentConfig(), config.isValid else {
             throw SubsonicError.notConfigured
