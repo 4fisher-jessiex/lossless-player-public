@@ -391,8 +391,12 @@ struct SongListView: View {
                 .onChanged { _ in postCollapseSignal() }
         )
         .refreshable {
-            discoverRefreshToken += 1
-            await library.rescan()
+            // 下拉刷新:四音源推荐重新拉 + 本地曲库重扫,
+            // 两边都等完转圈才结束
+            async let discoverTask: Void =
+                discover.load(qobuz: qobuz, force: true)
+            async let rescanTask: Void = library.rescan()
+            _ = await (discoverTask, rescanTask)
         }
     }
 
@@ -420,32 +424,32 @@ struct SongListView: View {
             .listRowSeparator(.hidden)
         }
         if !discover.privateNewest.isEmpty {
-            discoverHeader("最新入库", "私人服务器")
+            discoverHeader("最新入库", "私人服务器", section: .privateNewest)
             DiscoverPrivateAlbumRow(albums: discover.privateNewest)
                 .discoverRowStyle()
         }
         if !discover.privateRandom.isEmpty {
-            discoverHeader("随机专辑", "私人服务器")
+            discoverHeader("随机专辑", "私人服务器", section: .privateRandom)
             DiscoverPrivateAlbumRow(albums: discover.privateRandom)
                 .discoverRowStyle()
         }
         if !discover.newAlbums.isEmpty {
-            discoverHeader("新专辑", "Qobuz 官方推荐")
+            discoverHeader("新专辑", "Qobuz 官方推荐", section: .qobuzNew)
             DiscoverAlbumRow(albums: discover.newAlbums)
                 .discoverRowStyle()
         }
         if !discover.hotAlbums.isEmpty {
-            discoverHeader("热门专辑", "Qobuz 大家都在听")
+            discoverHeader("热门专辑", "Qobuz 大家都在听", section: .qobuzHot)
             DiscoverAlbumRow(albums: discover.hotAlbums)
                 .discoverRowStyle()
         }
         if !discover.editorPlaylists.isEmpty {
-            discoverHeader("编辑精选歌单", "Qobuz 官方推荐")
+            discoverHeader("编辑精选歌单", "Qobuz 官方推荐", section: .qobuzEditor)
             DiscoverPlaylistRow(playlists: discover.editorPlaylists)
                 .discoverRowStyle()
         }
         if !discover.tidalPlaylists.isEmpty {
-            discoverHeader("官方推荐歌单", "Tidal")
+            discoverHeader("官方推荐歌单", "Tidal", section: .tidal)
             DiscoverSourcePlaylistRow(items: discover.tidalPlaylists.map {
                 playlist in
                 DiscoverSourcePlaylistRow.Item(
@@ -462,7 +466,7 @@ struct SongListView: View {
         chartRows(title: "热门单曲", source: "Deezer 官方榜单",
                   tracks: discover.deezerChart)
         if !discover.deezerPlaylists.isEmpty {
-            discoverHeader("热门歌单", "Deezer 官方推荐")
+            discoverHeader("热门歌单", "Deezer 官方推荐", section: .deezerPlaylists)
             DiscoverSourcePlaylistRow(items: discover.deezerPlaylists.map {
                 playlist in
                 DiscoverSourcePlaylistRow.Item(
@@ -481,8 +485,15 @@ struct SongListView: View {
         }
     }
 
-    private func discoverHeader(_ title: String, _ source: String) -> some View {
-        DiscoverHeaderRow(title: title, source: source)
+    private func discoverHeader(
+        _ title: String, _ source: String,
+        section: DiscoverModel.Section) -> some View {
+        DiscoverHeaderRow(
+            title: title, source: source,
+            isRefreshing: discover.refreshing.contains(section),
+            onRefresh: {
+                Task { await discover.refresh(section, qobuz: qobuz) }
+            })
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 6, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
@@ -492,8 +503,21 @@ struct SongListView: View {
     private func chartRows(title: String, source: String,
                            tracks: [SourceTrack]) -> some View {
         if !tracks.isEmpty {
-            DiscoverHeaderRow(title: title, source: source) {
-                playSourceTracks(tracks, from: 0, player: player)
+            DiscoverHeaderRow(
+                title: title, source: source,
+                onPlayAll: {
+                    playSourceTracks(tracks, from: 0, player: player)
+                },
+                isRefreshing: discover.refreshing.contains(.deezerChart),
+                onRefresh: {
+                    Task {
+                        await discover.refresh(.deezerChart, qobuz: qobuz)
+                    }
+                })
+            .onAppear {
+                CoverImageCache.prefetch(
+                    urls: tracks.prefix(10).map { $0.coverURL },
+                    size: 48)
             }
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 2, trailing: 16))
             .listRowBackground(Color.clear)
