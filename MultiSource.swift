@@ -127,6 +127,7 @@ enum MultiSourceService {
     static func resolveMatch(source: TrackSource, title: String,
                              artist: String) async -> SourceTrack? {
         guard source.isMultiSource else { return nil }
+        AppLog.log("换源", "在\(source.label)找「\(title)」- \(artist)")
         let query = "\(title) \(artist)".trimmingCharacters(in: .whitespaces)
         let results: [SourceTrack]?
         if source == .subsonic {
@@ -134,7 +135,11 @@ enum MultiSourceService {
         } else {
             results = await search(source, query: query)
         }
-        guard let results, !results.isEmpty else { return nil }
+        guard let results, !results.isEmpty else {
+            AppLog.warn("换源", "\(source.label)没搜到(或没配置/连不上)")
+            return nil
+        }
+        AppLog.log("换源", "\(source.label)搜到 \(results.count) 首,挑最像的")
         var best: (item: SourceTrack, score: Int)?
         for item in results {
             let titleScore = QobuzDownloader.nameScore(item.title, title)
@@ -146,7 +151,11 @@ enum MultiSourceService {
         }
         guard let best,
               QobuzDownloader.nameScore(best.item.title, title) >= 2,
-              best.score >= 5 else { return nil }
+              best.score >= 5 else {
+            AppLog.warn("换源", "\(source.label)最像的「\(best?.item.title ?? "?")」分数不够(best=\(best?.score ?? -1)),不乱播")
+            return nil
+        }
+        AppLog.log("换源", "\(source.label)匹配上「\(best.item.title)」- \(best.item.artist)(score=\(best.score))")
         return best.item
     }
 
@@ -156,10 +165,12 @@ enum MultiSourceService {
     /// Deezer 文件是加密的,没有可直接流播的地址:抛错让
     /// 播放引擎等下载解密完播本地(纯流模式下到临时目录)。
     static func streamURL(for track: Track) async throws -> (URL, String, String) {
+        AppLog.log("取流", "\(track.effectiveSource.label)「\(track.title)」")
         switch track.effectiveSource {
         case .subsonic: return try await SubsonicService.streamURL(for: track)
         case .tidal: return try await TidalService.streamURL(for: track)
         case .deezer:
+            AppLog.log("取流", "Deezer 无直链,等下载解密")
             throw MultiSourceError.unplayable("Deezer 需下载解密后播放")
         case .local, .qobuz:
             throw MultiSourceError.unplayable("不是多音源曲目")
@@ -172,9 +183,11 @@ enum MultiSourceService {
         switch track.effectiveSource {
         case .deezer:
             let info = try await DeezerService.downloadInfo(for: track)
+            AppLog.log("下载", "Deezer 计划 ext=\(info.ext) 需解密 \(AppLog.url(info.url))")
             return (info.url, info.ext, true)
         case .subsonic, .tidal:
-            let (url, _, ext) = try await streamURL(for: track)
+            let (url, quality, ext) = try await streamURL(for: track)
+            AppLog.log("下载", "\(track.effectiveSource.label) 计划 \(quality) ext=\(ext) \(AppLog.url(url))")
             return (url, ext, false)
         case .local, .qobuz:
             throw MultiSourceError.unplayable("不是多音源曲目")
@@ -320,12 +333,14 @@ final class MultiSourceStore: ObservableObject {
                     completion: @escaping (URL?) -> Void) {
         let key = track.id
         if let local = localFileURL(key: key) {
+            AppLog.log("下载", "\(track.effectiveSource.label)「\(track.title)」本地已有 \(local.lastPathComponent)")
             completion(local)
             return
         }
         if mode == .streamOnly {
             // 只有 Deezer 需要下完解密才能播:下到临时目录
             guard track.effectiveSource == .deezer else { return }
+            AppLog.log("下载", "Deezer 纯流模式:下到临时目录解密「\(track.title)」")
             handlers[key, default: []].append(completion)
             enqueue(Job(track: track, cacheOnly: true, tempOnly: true),
                     priority: priority)
@@ -338,7 +353,11 @@ final class MultiSourceStore: ObservableObject {
     /// 手动点下载按钮:始终进音乐库
     func downloadSingle(_ track: Track) {
         let key = track.id
-        if isDownloaded(key: key) { return }
+        AppLog.log("下载", "手动下载 \(track.effectiveSource.label)「\(track.title)」")
+        if isDownloaded(key: key) {
+            AppLog.log("下载", "已下载过,跳过")
+            return
+        }
         enqueue(Job(track: track, cacheOnly: false), priority: false)
     }
 
@@ -370,8 +389,10 @@ final class MultiSourceStore: ObservableObject {
             let key = job.track.id
             states[key] = .downloading
             fractions[key] = max(fractions[key] ?? 0, 0.01) // 取流阶段也别显示 0%
+            AppLog.log("下载", "开始 \(job.track.effectiveSource.label)「\(job.track.title)」落点=\(job.tempOnly ? "临时" : (job.cacheOnly ? "缓存" : "音乐库"))")
             do {
                 let dest = try await download(job)
+                AppLog.log("下载", "完成「\(job.track.title)」-> \(dest.lastPathComponent)")
                 if !job.tempOnly {
                     record(key: key, fileURL: dest, cacheOnly: job.cacheOnly)
                 }
@@ -396,6 +417,7 @@ final class MultiSourceStore: ObservableObject {
                         + error.localizedDescription
                 }
                 lastFailure[key] = reason
+                AppLog.error("下载", "失败「\(job.track.title)」:\(reason)")
                 let hadHandlers = handlers[key] != nil
                 fireHandlers(key: key, url: nil)
                 if !hadHandlers {
@@ -424,6 +446,7 @@ final class MultiSourceStore: ObservableObject {
         // 删掉重下,别每次都卡在同一个坏文件上
         if FileManager.default.fileExists(atPath: dest.path),
            !Self.looksLikeAudio(dest) {
+            AppLog.warn("下载", "同名文件不是音频(残片),删掉重下:\(dest.lastPathComponent)")
             try? FileManager.default.removeItem(at: dest)
         }
         if !FileManager.default.fileExists(atPath: dest.path) {
@@ -438,12 +461,17 @@ final class MultiSourceStore: ObservableObject {
                     try? FileManager.default.removeItem(at: dest)
                     throw MultiSourceError.unplayable("Deezer 曲目缺 id")
                 }
+                let encSize = (try? FileManager.default.attributesOfItem(
+                    atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? 0
+                AppLog.log("Deezer", "开始解密 \(dest.lastPathComponent)(\(encSize)B)")
                 do {
                     try await Task.detached(priority: .userInitiated) {
                         try Blowfish.decryptDeezerFile(at: dest,
                                                        trackId: trackId)
                     }.value
+                    AppLog.log("Deezer", "解密完成,像音频=\(Self.looksLikeAudio(dest) ? "是" : "否")")
                 } catch {
+                    AppLog.error("Deezer", "解密失败:\(error.localizedDescription)")
                     try? FileManager.default.removeItem(at: dest)
                     throw MultiSourceError.unplayable(
                         "Deezer 解密失败:\(error.localizedDescription)")
@@ -451,6 +479,7 @@ final class MultiSourceStore: ObservableObject {
             }
             // 校验真是音频文件:防把 404 错误页/没解开的加密文件存成歌
             guard Self.looksLikeAudio(dest) else {
+                AppLog.error("下载", "下完校验不是音频,删掉:\(dest.lastPathComponent)")
                 try? FileManager.default.removeItem(at: dest)
                 throw MultiSourceError.unplayable(
                     needsDecrypt ? "Deezer 解密后不是音频(ARL/账号权限问题?)"
@@ -504,6 +533,7 @@ final class MultiSourceStore: ObservableObject {
 
     private func downloadFile(from url: URL, to dest: URL, key: String,
                               estimatedBytes: Int64 = 0) async throws {
+        AppLog.log("下载", "GET \(AppLog.url(url)) -> \(dest.lastPathComponent) 估算=\(estimatedBytes)B")
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let delegate = QDownloadDelegate()
             let config = URLSessionConfiguration.default
@@ -517,6 +547,7 @@ final class MultiSourceStore: ObservableObject {
             var lastBytes: Int64 = 0
             var lastProgressAt = Date()
             var finished = false
+            var lastMilestone = 0 // 已记的进度里程碑(25/50/75/90)
             func markFinished() -> Bool {
                 lock.lock(); defer { lock.unlock() }
                 if finished { return false }
@@ -530,7 +561,20 @@ final class MultiSourceStore: ObservableObject {
                     lastBytes = written
                     lastProgressAt = Date()
                 }
+                // 进度里程碑只记 25/50/75/90,别刷屏
+                let totalForLog = expected > 0 ? expected : estimatedBytes
+                var milestone = 0
+                if totalForLog > 0 {
+                    let pct = Int(Double(written) / Double(totalForLog) * 100)
+                    for mark in [25, 50, 75, 90] where pct >= mark && mark > lastMilestone {
+                        milestone = mark
+                    }
+                    if milestone > 0 { lastMilestone = milestone }
+                }
                 lock.unlock()
+                if milestone > 0 {
+                    AppLog.log("下载", "\(dest.lastPathComponent) 进度 \(milestone)%(\(written)/\(totalForLog)B)")
+                }
                 Task { @MainActor in
                     guard let self else { return }
                     // expected<=0(CDN 没给总大小)时用估算值,
@@ -546,17 +590,22 @@ final class MultiSourceStore: ObservableObject {
             }
             delegate.onFinish = { [weak self] location in
                 guard markFinished() else { return }
+                let size = (try? FileManager.default.attributesOfItem(
+                    atPath: location.path)[.size] as? NSNumber)?.int64Value ?? 0
+                AppLog.log("下载", "下完 \(dest.lastPathComponent)(\(size)B)")
                 do {
                     try FileManager.default.moveItem(at: location, to: dest)
                     Task { @MainActor in self?.activeSession = nil }
                     cont.resume()
                 } catch {
+                    AppLog.error("下载", "搬文件失败 \(dest.lastPathComponent):\(error.localizedDescription)")
                     Task { @MainActor in self?.activeSession = nil }
                     cont.resume(throwing: error)
                 }
             }
             delegate.onError = { [weak self] error in
                 guard markFinished() else { return }
+                AppLog.error("下载", "下载出错 \(dest.lastPathComponent):\(error.localizedDescription)")
                 Task { @MainActor in self?.activeSession = nil }
                 cont.resume(throwing: error)
             }
@@ -572,6 +621,7 @@ final class MultiSourceStore: ObservableObject {
                     lock.unlock()
                     if done { return }
                     if stalled {
+                        AppLog.warn("下载", "25 秒无新字节,看门狗取消 \(dest.lastPathComponent)")
                         task.cancel()
                         return
                     }
