@@ -733,12 +733,13 @@ struct SongListView: View {
         let results = sourceResults[source] ?? []
         let searching = sourceSearching.contains(source)
         let searched = sourceSearchedQuery[source] == trimmedQuery
-        let subtitle: String
-        switch source {
-        case .tidal: subtitle = "FLAC 优先 · 点歌边听边播"
-        case .deezer: subtitle = "FLAC · 点歌先下载解密再播"
-        default: subtitle = "你的服务器 · 原始音质 · 点歌边听边播"
-        }
+        let subtitle: String = {
+            switch source {
+            case .tidal: return "FLAC 优先 · 点歌边听边播"
+            case .deezer: return "FLAC · 点歌先下载解密再播"
+            default: return "你的服务器 · 原始音质 · 点歌边听边播"
+            }
+        }()
         // 还没搜完先不占位;搜完没结果(或接口挂了)静默隐藏整区
         if searching && results.isEmpty {
             sectionHeaderRow(title: source.label,
