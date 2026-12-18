@@ -174,6 +174,7 @@ struct SongListView: View {
     @EnvironmentObject var player: PlayerEngine
     @EnvironmentObject var qobuz: QobuzDownloader
     @EnvironmentObject var subsonic: SubsonicStore
+    @EnvironmentObject var extra: ExtraSourceStore
     @Binding var showImporter: Bool
     @Binding var selectedTab: Int
     @Binding var showNowPlaying: Bool
@@ -646,7 +647,8 @@ struct SongListView: View {
             localTrackRows(visibleItems(filtered, sectionKey: "local"))
         }
 
-        // 在线两家按优先级排:优先的那家分区在前
+        // 私人服务器/Qobuz 按优先级排,其后 Tidal、Deezer
+        // (填了凭证才出现分区)
         if sourcePriority == .qobuzFirst {
             qobuzSection
             if subsonic.isConfigured {
@@ -657,6 +659,12 @@ struct SongListView: View {
                 sourceSection(.subsonic)
             }
             qobuzSection
+        }
+        if extra.tidalConfigured {
+            sourceSection(.tidal)
+        }
+        if extra.deezerConfigured {
+            sourceSection(.deezer)
         }
     }
 
@@ -725,7 +733,12 @@ struct SongListView: View {
         let results = sourceResults[source] ?? []
         let searching = sourceSearching.contains(source)
         let searched = sourceSearchedQuery[source] == trimmedQuery
-        let subtitle = "你的服务器 · 原始音质 · 点歌边听边播"
+        let subtitle: String
+        switch source {
+        case .tidal: subtitle = "FLAC 优先 · 点歌边听边播"
+        case .deezer: subtitle = "FLAC · 点歌先下载解密再播"
+        default: subtitle = "你的服务器 · 原始音质 · 点歌边听边播"
+        }
         // 还没搜完先不占位;搜完没结果(或接口挂了)静默隐藏整区
         if searching && results.isEmpty {
             sectionHeaderRow(title: source.label,
@@ -813,7 +826,7 @@ struct SongListView: View {
         .listRowSeparator(.hidden)
     }
 
-    // MARK: 在线搜索(输入防抖 0.7 秒,私人服务器与 Qobuz 独立出结果)
+    // MARK: 在线搜索(输入防抖 0.7 秒,各音源独立出结果)
 
     private func scheduleSearches() {
         searchTask?.cancel()
@@ -841,6 +854,12 @@ struct SongListView: View {
         expandedSections = []
         if subsonic.isConfigured {
             Task { await runSourceSearch(.subsonic, query: query) }
+        }
+        if extra.tidalConfigured {
+            Task { await runSourceSearch(.tidal, query: query) }
+        }
+        if extra.deezerConfigured {
+            Task { await runSourceSearch(.deezer, query: query) }
         }
         if qobuz.isLoggedIn {
             Task { await runQobuzSearch(query) }
@@ -887,6 +906,7 @@ struct SettingsView: View {
     @EnvironmentObject var qobuz: QobuzDownloader
     @EnvironmentObject var multi: MultiSourceStore
     @EnvironmentObject var subsonic: SubsonicStore
+    @EnvironmentObject var extra: ExtraSourceStore
     @State private var cacheSize: Int64 = 0
     @State private var showClearCacheConfirm = false
     /// 音源优先级,存 UserDefaults,改完立即生效
@@ -906,7 +926,7 @@ struct SettingsView: View {
             } header: {
                 Text("音源优先级")
             } footer: {
-                Text("搜索分区、榜单点歌和播不了自动换源,都先找优先的那家,没有再换另一家。本地音乐始终排第一。")
+                Text("搜索分区、榜单点歌和播不了自动换源,私人服务器和 Qobuz 先按这里排,其后依次 Tidal、Deezer。本地音乐始终排第一。")
             }
 
             Section {
@@ -916,7 +936,7 @@ struct SettingsView: View {
             } header: {
                 Text("边听模式")
             } footer: {
-                Text("点播在线歌曲(私人服务器/Qobuz)时怎么存。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
+                Text("点播在线歌曲(私人服务器/Qobuz/Tidal/Deezer)时怎么存。Deezer 加密文件必须下完解密才能播,纯流模式下到临时目录。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
             }
 
             Section {
@@ -954,6 +974,57 @@ struct SettingsView: View {
                 Text("私人服务器")
             } footer: {
                 Text("连你自己笔记本改的服务器,听存那儿的歌,原始音质不转码。配置后首页搜索会多一个「私人服务器」分区。")
+            }
+
+            Section {
+                NavigationLink {
+                    TidalSettingsView()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "waveform")
+                            .font(.title3)
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Tidal")
+                                .font(.body)
+                                .foregroundStyle(Color(.label))
+                            Text(extra.tidalConfigured
+                                 ? "已填 token · \(extra.tidal?.countryCode ?? "")"
+                                 : "未配置 · 填 access token")
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                NavigationLink {
+                    DeezerSettingsView()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "music.note")
+                            .font(.title3)
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Deezer")
+                                .font(.body)
+                                .foregroundStyle(Color(.label))
+                            Text(extra.deezerConfigured
+                                 ? "已填 ARL"
+                                 : "未配置 · 填 ARL")
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("Tidal / Deezer")
+            } footer: {
+                Text("填你自己账号的凭证(存钥匙串),填好后首页搜索会多出对应分区,能搜能播能下。没填的音源不出现,换源时自动跳过。")
             }
 
             Section {
