@@ -86,15 +86,21 @@ enum MultiSourceError: Error {
 enum StreamKind {
     case direct
     case hls
+    /// Tidal PKCE 取流的 DASH MPD:AVPlayer 播不了,
+    /// 下载侧解析 MPD 拼 init+分段成 .m4a,流播等缓存
+    case dash
 }
 
 struct StreamInfo {
     let url: URL
     /// 实际音质文字,如 "Tidal · FLAC"
     let quality: String
-    /// 落盘扩展名(HLS 拼接为 m4a)
+    /// 落盘扩展名(HLS/DASH 拼接为 m4a)
     let ext: String
     let kind: StreamKind
+    /// DASH 的 MPD 原文(manifest 是 base64 内嵌的,没有
+    /// 可下载的清单 URL);kind=.dash 时 url 只是占位
+    var manifestData: Data? = nil
 }
 
 struct DownloadPlan {
@@ -103,6 +109,8 @@ struct DownloadPlan {
     /// Deezer 加密文件需解密
     let needsDecrypt: Bool
     let kind: StreamKind
+    var manifestData: Data? = nil
+    var quality: String = ""
 }
 
 enum MultiSourceService {
@@ -216,9 +224,13 @@ enum MultiSourceService {
                                 needsDecrypt: true, kind: .direct)
         case .subsonic, .tidal:
             let info = try await streamInfo(for: track)
-            AppLog.log("下载", "\(track.effectiveSource.label) 计划 \(info.quality) kind=\(info.kind == .hls ? "HLS拼分段" : "直链") ext=\(info.ext) \(AppLog.url(info.url))")
+            let kindText = info.kind == .hls ? "HLS拼分段"
+                : (info.kind == .dash ? "DASH拼分段" : "直链")
+            AppLog.log("下载", "\(track.effectiveSource.label) 计划 \(info.quality) kind=\(kindText) ext=\(info.ext) \(AppLog.url(info.url))")
             return DownloadPlan(url: info.url, ext: info.ext,
-                                needsDecrypt: false, kind: info.kind)
+                                needsDecrypt: false, kind: info.kind,
+                                manifestData: info.manifestData,
+                                quality: info.quality)
         case .local, .qobuz:
             throw MultiSourceError.unplayable("不是多音源曲目")
         }
@@ -359,7 +371,10 @@ final class MultiSourceStore: ObservableObject {
 
     /// 边听时存歌,落点看边听模式;纯流模式直接返回不存不回调。
     /// 已有本地文件直接回调;已在队列只挂回调不重复下。
+    /// forceTemp:纯流模式但音源没法流播(Tidal DASH)时,
+    /// 像 Deezer 一样下到临时目录拼完播,不进库不进索引
     func cacheTrack(_ track: Track, mode: StreamCacheMode, priority: Bool,
+                    forceTemp: Bool = false,
                     completion: @escaping (URL?) -> Void) {
         let key = track.id
         if let local = localFileURL(key: key) {
@@ -368,9 +383,10 @@ final class MultiSourceStore: ObservableObject {
             return
         }
         if mode == .streamOnly {
-            // 只有 Deezer 需要下完解密才能播:下到临时目录
-            guard track.effectiveSource == .deezer else { return }
-            AppLog.log("下载", "Deezer 纯流模式:下到临时目录解密「\(track.title)」")
+            // Deezer 需下完解密、Tidal DASH 需拼完才能播:
+            // 纯流模式下到临时目录
+            guard track.effectiveSource == .deezer || forceTemp else { return }
+            AppLog.log("下载", "\(track.effectiveSource.label) 纯流模式:下到临时目录处理「\(track.title)」")
             handlers[key, default: []].append(completion)
             enqueue(Job(track: track, cacheOnly: true, tempOnly: true),
                     priority: priority)
@@ -482,7 +498,18 @@ final class MultiSourceStore: ObservableObject {
             try? FileManager.default.removeItem(at: dest)
         }
         if !FileManager.default.fileExists(atPath: dest.path) {
-            if plan.kind == .hls {
+            if plan.kind == .dash {
+                // DASH(Tidal PKCE):解析 MPD,init+分段拼 .m4a
+                guard let mpd = plan.manifestData else {
+                    throw MultiSourceError.unplayable("DASH 清单缺失")
+                }
+                try await downloadDASH(mpd: mpd, to: dest,
+                                       key: job.track.id,
+                                       estimatedBytes: Self.estimatedBytes(
+                                           ext: plan.quality.contains("FLAC")
+                                               ? "flac" : ext,
+                                           duration: job.track.duration))
+            } else if plan.kind == .hls {
                 // HLS(Tidal EMU):解析 m3u8,init+分段拼成 .m4a,
                 // 不能把播放列表本身当音频下
                 try await downloadHLS(from: streamURL, to: dest,
@@ -680,7 +707,7 @@ final class MultiSourceStore: ObservableObject {
     // SAMPLE-AES)拼不了,直接报错走换源。每段 30 秒停滞
     // 超时、失败重试一次;进度按已下字节/估算(封顶 99%)。
 
-    private struct HLSSegment {
+    struct HLSSegment {
         let url: URL
         var byteRange: (offset: Int64, length: Int64)?
     }
@@ -857,7 +884,8 @@ final class MultiSourceStore: ObservableObject {
     }
 
     private func fetchHLSSegment(_ segment: HLSSegment, index: Int,
-                                 total: Int) async throws -> Data {
+                                 total: Int, label: String = "HLS")
+        async throws -> Data {
         var lastError: Error?
         for attempt in 1...2 {
             do {
@@ -879,22 +907,429 @@ final class MultiSourceStore: ObservableObject {
                 session.finishTasksAndInvalidate()
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard status == 200 || status == 206 else {
-                    AppLog.warn("下载", "HLS 第 \(index + 1)/\(total) 段 HTTP \(status)(尝试 \(attempt))")
+                    AppLog.warn("下载", "\(label) 第 \(index + 1)/\(total) 段 HTTP \(status)(尝试 \(attempt))")
                     throw MultiSourceError.unplayable(
-                        "HLS 分段 HTTP \(status)")
+                        "\(label) 分段 HTTP \(status)")
                 }
                 let data = try Data(contentsOf: location)
                 if index == 0 || (index + 1) % 20 == 0 || index + 1 == total {
-                    AppLog.log("下载", "HLS 第 \(index + 1)/\(total) 段 \(data.count)B \(AppLog.url(segment.url))")
+                    AppLog.log("下载", "\(label) 第 \(index + 1)/\(total) 段 \(data.count)B \(AppLog.url(segment.url))")
                 }
                 return data
             } catch {
                 lastError = error
-                AppLog.warn("下载", "HLS 第 \(index + 1)/\(total) 段失败(尝试 \(attempt)):\(error.localizedDescription)")
+                AppLog.warn("下载", "\(label) 第 \(index + 1)/\(total) 段失败(尝试 \(attempt)):\(error.localizedDescription)")
             }
         }
         throw lastError
-            ?? MultiSourceError.unplayable("HLS 分段下载失败")
+            ?? MultiSourceError.unplayable("\(label) 分段下载失败")
+    }
+    // MARK: DASH 下载(Tidal PKCE):解析 MPD 拼 init+分段成 .m4a
+    //
+    // 实机日志(2026-12-18):PKCE 登录后三档都返回
+    // manifestMimeType=application/dash+xml,MPD 约 4KB
+    // (base64 内嵌)。tidal-dl-ng/tidalapi 同款处理:
+    // SegmentTemplate(initialization/media 模板 $Number$/
+    // $Time$)+ SegmentTimeline,或 SegmentList/SegmentBase;
+    // 分段是 fMP4,init+media 依次拼接即完整 .m4a。
+    // ContentProtection(真 DRM)拼不了,报错走换源。
+
+    private func downloadDASH(mpd: Data, to dest: URL,
+                              key: String, estimatedBytes: Int64) async throws {
+        AppLog.log("下载", "DASH 解析 MPD(\(mpd.count)B) -> \(dest.lastPathComponent)")
+        let segments = try DASHManifestParser.parse(mpd)
+        guard !segments.isEmpty else {
+            AppLog.error("下载", "DASH MPD 里没有分段")
+            throw MultiSourceError.unplayable("DASH 清单没有分段")
+        }
+        AppLog.log("下载", "DASH 共 \(segments.count) 段(含 init),开始拼接")
+        let part = dest.appendingPathExtension("part")
+        try? FileManager.default.removeItem(at: part)
+        guard FileManager.default.createFile(atPath: part.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: part) else {
+            throw MultiSourceError.unplayable("DASH 临时文件创建失败")
+        }
+        var written: Int64 = 0
+        var lastMilestone = 0
+        do {
+            for (index, segment) in segments.enumerated() {
+                let data = try await fetchHLSSegment(
+                    segment, index: index, total: segments.count,
+                    label: "DASH")
+                try handle.write(contentsOf: data)
+                written += Int64(data.count)
+                let fraction = estimatedBytes > 0
+                    ? min(0.99, Double(written) / Double(estimatedBytes))
+                    : min(0.99, Double(index + 1) / Double(segments.count))
+                fractions[key] = max(fractions[key] ?? 0, fraction)
+                let pct = Int(fraction * 100)
+                for mark in [25, 50, 75, 90]
+                where pct >= mark && mark > lastMilestone {
+                    lastMilestone = mark
+                    AppLog.log("下载", "DASH \(dest.lastPathComponent) 进度 \(mark)%(\(written)B,第 \(index + 1)/\(segments.count) 段)")
+                }
+            }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: part)
+            throw error
+        }
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: part, to: dest)
+        AppLog.log("下载", "DASH 拼接完成 \(dest.lastPathComponent)(\(written)B)")
+    }
+}
+
+// MARK: - DASH MPD 解析
+
+/// 只解析点播音频需要的子集:选最高码率音频 Representation,
+/// 展开 SegmentTemplate/SegmentTimeline、SegmentList、
+/// SegmentBase,BaseURL 逐层相对解析。加密直接抛错。
+enum DASHManifestParser {
+    fileprivate struct Representation {
+        var id = ""
+        var bandwidth = 0
+        var codecs = ""
+        var mimeType = ""
+        var baseURLs: [String] = []
+        var template: SegmentTemplate?
+        var segmentList: [String] = []
+        var segmentBaseInit: String?
+        var segmentBaseMedia: String?
+    }
+    fileprivate struct SegmentTemplate {
+        var initialization: String?
+        var media: String?
+        var startNumber = 1
+        var timescale: Double = 1
+        var duration: Double = 0
+        var timeline: [(t: Int64?, d: Int64, r: Int)] = []
+    }
+    fileprivate struct AdaptationSet {
+        var mimeType = ""
+        var contentType = ""
+        var codecs = ""
+        var baseURLs: [String] = []
+        var template: SegmentTemplate?
+        var representations: [Representation] = []
+    }
+
+    static func parse(_ data: Data) throws -> [MultiSourceStore.HLSSegment] {
+        let delegate = Delegate()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        guard parser.parse() else {
+            AppLog.error("下载", "DASH MPD XML 解析失败:\(parser.parserError?.localizedDescription ?? "?")")
+            throw MultiSourceError.unplayable("DASH 清单解析失败")
+        }
+        if delegate.hasContentProtection {
+            AppLog.error("下载", "DASH 带 ContentProtection(DRM),拼不了")
+            throw MultiSourceError.unplayable(
+                "DASH 加密(DRM),无法拼接下载")
+        }
+        // 选音频 AdaptationSet(没有标记时退到全部)
+        let audioSets = delegate.sets.filter {
+            $0.mimeType.hasPrefix("audio") || $0.contentType == "audio"
+                || $0.codecs.lowercased().contains("flac")
+                || $0.codecs.lowercased().contains("mp4a")
+                || $0.representations.contains {
+                    $0.mimeType.hasPrefix("audio")
+                        || $0.codecs.lowercased().contains("flac")
+                        || $0.codecs.lowercased().contains("mp4a")
+                }
+        }
+        let pool = (audioSets.isEmpty ? delegate.sets : audioSets)
+            .flatMap { set in set.representations.map { (set, $0) } }
+        guard let (set, rep) = pool.max(by: {
+            $0.1.bandwidth < $1.1.bandwidth
+        }) else {
+            throw MultiSourceError.unplayable("DASH 清单没有音频轨")
+        }
+        AppLog.log("下载", "DASH 选轨 id=\(rep.id) bandwidth=\(rep.bandwidth) codecs=\(rep.codecs.isEmpty ? set.codecs : rep.codecs) mime=\(rep.mimeType.isEmpty ? set.mimeType : rep.mimeType) 时长=\(delegate.duration)s")
+
+        // BaseURL 逐层:MPD -> Period -> AdaptationSet -> Representation
+        var base: URL?
+        for level in [delegate.mpdBaseURLs, delegate.periodBaseURLs,
+                      set.baseURLs, rep.baseURLs] {
+            for text in level {
+                if let resolved = resolve(text, relativeTo: base) {
+                    base = resolved
+                }
+            }
+        }
+
+        var segments: [MultiSourceStore.HLSSegment] = []
+        func appendSegment(_ template: String, number: Int,
+                           time: Int64) {
+            let text = expand(template, rep: rep, number: number,
+                              time: time)
+            if let url = resolve(text, relativeTo: base) {
+                segments.append(.init(url: url, byteRange: nil))
+            }
+        }
+
+        if let template = rep.template ?? set.template,
+           let media = template.media {
+            if let initialization = template.initialization {
+                appendSegment(initialization,
+                              number: template.startNumber, time: 0)
+                AppLog.log("下载", "DASH init 段 \(segments.first.map { AppLog.url($0.url) } ?? "?")")
+            }
+            if !template.timeline.isEmpty {
+                var time: Int64 = 0
+                var number = template.startNumber
+                for entry in template.timeline {
+                    if let t = entry.t { time = t }
+                    // r=-1:重复到 Period 结束
+                    var repeats = entry.r
+                    if repeats < 0 {
+                        let total = delegate.duration * template.timescale
+                        repeats = entry.d > 0
+                            ? max(0, Int((total - Double(time))
+                                         / Double(entry.d)) - 1)
+                            : 0
+                    }
+                    for _ in 0...repeats {
+                        appendSegment(media, number: number, time: time)
+                        number += 1
+                        time += entry.d
+                    }
+                }
+            } else if template.duration > 0, delegate.duration > 0 {
+                let segmentSeconds = template.duration / template.timescale
+                let count = Int(ceil(delegate.duration / segmentSeconds))
+                for i in 0..<count {
+                    appendSegment(media,
+                                  number: template.startNumber + i,
+                                  time: Int64(Double(i) * template.duration))
+                }
+            }
+        } else if !rep.segmentList.isEmpty {
+            for text in rep.segmentList {
+                if let url = resolve(text, relativeTo: base) {
+                    segments.append(.init(url: url, byteRange: nil))
+                }
+            }
+        } else if let media = rep.segmentBaseMedia {
+            if let initialization = rep.segmentBaseInit,
+               let url = resolve(initialization, relativeTo: base) {
+                segments.append(.init(url: url, byteRange: nil))
+            }
+            if let url = resolve(media, relativeTo: base) {
+                segments.append(.init(url: url, byteRange: nil))
+            }
+        }
+        AppLog.log("下载", "DASH 解析出 \(segments.count) 段")
+        return segments
+    }
+
+    private static func resolve(_ text: String,
+                                relativeTo base: URL?) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let base {
+            return URL(string: trimmed, relativeTo: base)?.absoluteURL
+        }
+        return URL(string: trimmed)
+    }
+
+    /// 模板展开:$RepresentationID$/$Bandwidth$/$Number$/
+    /// $Number%04d$/$Time$,$$ 是转义的 $
+    private static func expand(_ template: String,
+                               rep: Representation,
+                               number: Int, time: Int64) -> String {
+        var result = ""
+        var rest = Substring(template)
+        while let dollar = rest.firstIndex(of: "$") {
+            result += rest[..<dollar]
+            let after = rest[rest.index(after: dollar)...]
+            guard let end = after.firstIndex(of: "$") else {
+                result += "$"
+                rest = after
+                break
+            }
+            let token = String(after[..<end])
+            rest = after[after.index(after: end)...]
+            if token.isEmpty {
+                result += "$"
+            } else if token == "RepresentationID" {
+                result += rep.id
+            } else if token == "Bandwidth" {
+                result += String(rep.bandwidth)
+            } else if token.hasPrefix("Number") {
+                result += formatNumber(number, token: token)
+            } else if token.hasPrefix("Time") {
+                result += formatNumber(Int(time), token: token)
+            } else {
+                result += "$" + token + "$"
+            }
+        }
+        result += rest
+        return result
+    }
+
+    private static func formatNumber(_ value: Int, token: String) -> String {
+        // $Number%04d$ 形:取 % 后宽度补零
+        guard let percent = token.firstIndex(of: "%") else {
+            return String(value)
+        }
+        let spec = token[token.index(after: percent)...]
+        let width = Int(spec.filter { $0.isNumber }) ?? 0
+        let text = String(value)
+        guard width > text.count else { return text }
+        return String(repeating: "0", count: width - text.count) + text
+    }
+
+    /// ISO8601 时长 PT3M29.5S / PT1H2M3S -> 秒
+    fileprivate static func parseDuration(_ text: String) -> Double {
+        var rest = Substring(text)
+        guard rest.hasPrefix("P") else { return 0 }
+        rest = rest.dropFirst()
+        var total = 0.0
+        var inTime = false
+        var number = ""
+        for ch in rest {
+            if ch == "T" {
+                inTime = true
+            } else if ch.isNumber || ch == "." {
+                number.append(ch)
+            } else {
+                let value = Double(number) ?? 0
+                number = ""
+                switch ch {
+                case "D": total += value * 86_400
+                case "H": total += value * 3_600
+                case "M": total += value * (inTime ? 60 : 2_592_000)
+                case "S": total += value
+                default: break
+                }
+            }
+        }
+        return total
+    }
+
+    private final class Delegate: NSObject, XMLParserDelegate {
+        var duration: Double = 0
+        var mpdBaseURLs: [String] = []
+        var periodBaseURLs: [String] = []
+        var sets: [AdaptationSet] = []
+        var hasContentProtection = false
+
+        private var stack: [String] = []
+        private var textBuffer = ""
+        private var currentSet: AdaptationSet?
+        private var currentRep: Representation?
+        private var currentTemplate: SegmentTemplate?
+        private var templateInRep = false
+        private var inSegmentList = false
+
+        func parser(_ parser: XMLParser, didStartElement element: String,
+                    namespaceURI: String?, qualifiedName: String?,
+                    attributes: [String: String]) {
+            stack.append(element)
+            textBuffer = ""
+            switch element {
+            case "MPD":
+                if let value = attributes["mediaPresentationDuration"] {
+                    duration = DASHManifestParser.parseDuration(value)
+                }
+            case "Period":
+                if duration == 0,
+                   let value = attributes["duration"] {
+                    duration = DASHManifestParser.parseDuration(value)
+                }
+            case "AdaptationSet":
+                currentSet = AdaptationSet(
+                    mimeType: attributes["mimeType"] ?? "",
+                    contentType: attributes["contentType"] ?? "",
+                    codecs: attributes["codecs"] ?? "")
+            case "Representation":
+                currentRep = Representation(
+                    id: attributes["id"] ?? "",
+                    bandwidth: Int(attributes["bandwidth"] ?? "") ?? 0,
+                    codecs: attributes["codecs"] ?? "",
+                    mimeType: attributes["mimeType"] ?? "")
+            case "SegmentTemplate":
+                currentTemplate = SegmentTemplate(
+                    initialization: attributes["initialization"],
+                    media: attributes["media"],
+                    startNumber: Int(attributes["startNumber"] ?? "") ?? 1,
+                    timescale: Double(attributes["timescale"] ?? "") ?? 1,
+                    duration: Double(attributes["duration"] ?? "") ?? 0)
+                templateInRep = currentRep != nil
+            case "S":
+                if currentTemplate != nil {
+                    currentTemplate?.timeline.append((
+                        t: Int64(attributes["t"] ?? ""),
+                        d: Int64(attributes["d"] ?? "") ?? 0,
+                        r: Int(attributes["r"] ?? "") ?? 0))
+                }
+            case "SegmentList":
+                inSegmentList = true
+            case "Initialization":
+                if inSegmentList, let source = attributes["sourceURL"] {
+                    currentRep?.segmentList.append(source)
+                } else {
+                    currentRep?.segmentBaseInit = attributes["sourceURL"]
+                }
+            case "SegmentURL":
+                if let media = attributes["media"] {
+                    if inSegmentList {
+                        currentRep?.segmentList.append(media)
+                    } else {
+                        currentRep?.segmentBaseMedia = media
+                    }
+                }
+            case "ContentProtection":
+                hasContentProtection = true
+            default:
+                break
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            textBuffer += string
+        }
+
+        func parser(_ parser: XMLParser, didEndElement element: String,
+                    namespaceURI: String?, qualifiedName: String?) {
+            let text = textBuffer.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            switch element {
+            case "BaseURL":
+                // 按父元素定层级
+                let parent = stack.dropLast().last ?? ""
+                switch parent {
+                case "MPD": mpdBaseURLs.append(text)
+                case "Period": periodBaseURLs.append(text)
+                case "AdaptationSet": currentSet?.baseURLs.append(text)
+                case "Representation": currentRep?.baseURLs.append(text)
+                default: break
+                }
+            case "SegmentTemplate":
+                if templateInRep {
+                    currentRep?.template = currentTemplate
+                } else {
+                    currentSet?.template = currentTemplate
+                }
+                currentTemplate = nil
+            case "SegmentList":
+                inSegmentList = false
+            case "Representation":
+                if let currentRep {
+                    currentSet?.representations.append(currentRep)
+                }
+                currentRep = nil
+            case "AdaptationSet":
+                if let currentSet { sets.append(currentSet) }
+                currentSet = nil
+            default:
+                break
+            }
+            if !stack.isEmpty { stack.removeLast() }
+            textBuffer = ""
+        }
     }
 }
 
