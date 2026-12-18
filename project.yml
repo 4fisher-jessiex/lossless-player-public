@@ -22,6 +22,7 @@ targets:
       - MultiSource.swift
       - CoverCache.swift
       - Subsonic.swift
+      - ExtraSources.swift
       - Secrets.generated.swift
       - LaunchScreen.storyboard
     info:
