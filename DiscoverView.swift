@@ -3,7 +3,7 @@ import SwiftUI
 /// 发现板块数据:只保留 Qobuz 官方推荐(新专辑/热门/编辑歌单)
 /// + QQ 音乐榜单(热歌/新歌)。QQ 只是榜单列表,不是音源:
 /// 点歌先去私人服务器、再去 Qobuz 搜同名同歌手匹配播放,
-/// 两家都没有就报错提示。
+/// 都试完才报错提示。
 ///
 /// 性能:以前整个发现区是一个 List 行里塞一个大 VStack,List 没法
 /// 回收、进首页要一次性全建出来,滚动明显掉帧。现在数据放
@@ -166,7 +166,7 @@ struct ChartTrackRow: View {
 
 /// 榜单整单进队列:每首先组装成待匹配曲目,播到时先去私人
 /// 服务器搜同名同歌手匹配自己的歌,没有再去 Qobuz 匹配无损版;
-/// 两家都没有就报错提示跳下一首。
+/// 都试完才报错提示跳下一首。
 @MainActor
 func playChartTracks(_ tracks: [ChartTrack], from index: Int,
                      player: PlayerEngine) {
