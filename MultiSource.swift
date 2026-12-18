@@ -42,6 +42,9 @@ struct SourceTrack: Identifiable {
     /// 格式/采样率/位深/比特率/大小(搜索结果能拿到的先填,
     /// 取流/缓存完再修正)
     var formatInfo: AudioFormatInfo? = nil
+    /// 音源内歌手/专辑 id(歌手页、热门歌手聚合用,拿不到为空)
+    var artistId: String? = nil
+    var albumId: String? = nil
 
     var id: String { "\(source.rawValue):\(sourceId)" }
 
