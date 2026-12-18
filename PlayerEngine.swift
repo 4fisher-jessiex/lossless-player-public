@@ -33,7 +33,10 @@ final class ProgressiveResourceLoader: NSObject,
     static let scheme = "progressive-cache"
     private let feed: ProgressiveFeed
     private let lock = NSLock()
+    private let serveLock = NSLock() // 防写盘通知与请求回调并发重复喂/收尾
     private var pending: [AVAssetResourceLoadingRequest] = []
+    private var requestLogCount = 0
+    private var servedBytes: Int64 = 0
 
     init(feed: ProgressiveFeed) {
         self.feed = feed
@@ -56,7 +59,15 @@ final class ProgressiveResourceLoader: NSObject,
                 ? feed.writtenBytes
                 : max(feed.estimatedBytes, feed.writtenBytes)
         }
-        lock.withLock { pending.append(loadingRequest) }
+        lock.withLock {
+            pending.append(loadingRequest)
+            requestLogCount += 1
+            if requestLogCount <= 20 {
+                let offset = loadingRequest.dataRequest?.requestedOffset ?? -1
+                let length = loadingRequest.dataRequest?.requestedLength ?? -1
+                AppLog.log("AVPlayer", "边播 loader 请求#\(requestLogCount) offset=\(offset) len=\(length) 已写=\(feed.writtenBytes)B 阈值=\(feed.readyThreshold)B 完成=\(feed.isFinished ? "是" : "否")")
+            }
+        }
         servePending()
         return true
     }
@@ -70,6 +81,8 @@ final class ProgressiveResourceLoader: NSObject,
     }
 
     private func servePending() {
+        serveLock.lock()
+        defer { serveLock.unlock() }
         let requests = lock.withLock { pending }
         for request in requests {
             if feed.isFailed {
@@ -89,6 +102,10 @@ final class ProgressiveResourceLoader: NSObject,
             }
             if let data = feed.read(offset: offset, length: wanted),
                !data.isEmpty {
+                if servedBytes == 0 {
+                    AppLog.log("AVPlayer", "边播 loader 首喂 \(data.count)B offset=\(offset)")
+                }
+                servedBytes += Int64(data.count)
                 dataRequest.respond(with: data)
                 if data.count >= wanted {
                     finish(request, error: false)
@@ -151,7 +168,15 @@ final class PlayerEngine: NSObject, ObservableObject {
         }
     }
     @Published var playMode: PlayMode = .sequence {
-        didSet { UserDefaults.standard.set(playMode.rawValue, forKey: "playMode") }
+        didSet {
+            UserDefaults.standard.set(playMode.rawValue, forKey: "playMode")
+            if oldValue != playMode {
+                plannedNextIndex = nil
+                plannedNextTrackId = nil
+                clearPreparedNext()
+                precacheNext()
+            }
+        }
     }
     var shuffle: Bool { playMode == .shuffle }
     var repeatMode: RepeatMode { playMode == .repeatOne ? .one : .all }
@@ -216,6 +241,23 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var lastFailedAttempt = -1
     private var triedSources: Set<TrackSource> = [] // 这首歌已经试过的音源
     private var userPausedWhileBuffering = false
+    /// 正在边播的 feed(无声超时重启一次用)
+    private var activeProgressiveFeed: ProgressiveFeed?
+    private var progressiveRestarted = false
+    private var lastProgressivePollLog = Date.distantPast
+    // 无缝衔接:预定下一首(随机模式也提前定好)+ 预加载好的
+    // AVPlayerItem/本地文件,切歌时直接换,不等取流/缓存
+    private var plannedNextIndex: Int?
+    private var plannedNextTrackId: String?
+    private var preparedNextTrackId: String?
+    private var preparedNextItem: AVPlayerItem?
+    private var preparedNextLoader: ProgressiveResourceLoader?
+    private var preparedNextFeed: ProgressiveFeed?
+    private var preparedNextFormat: AudioFormatInfo?
+    private var preparedLocalTrackId: String?
+    private var preparedLocalFile: AVAudioFile?
+    private var preparingNextId: String?
+    private var lastPrepareCheck = Date.distantPast
 
     private var isStreaming: Bool { streamPlayer != nil }
 
@@ -281,6 +323,9 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func play(track: Track, in list: [Track]) {
         playHistory = []
+        clearPreparedNext()
+        plannedNextIndex = nil
+        plannedNextTrackId = nil
         queue = list
         queueIndex = list.firstIndex(of: track) ?? 0
         startCurrent()
@@ -310,6 +355,10 @@ final class PlayerEngine: NSObject, ObservableObject {
         }
         queueTracks = queue
         queuePosition = queueIndex
+        clearPreparedNext()
+        plannedNextIndex = nil
+        plannedNextTrackId = nil
+        precacheNext()
     }
 
     func removeQueueItem(at offsets: IndexSet) {
@@ -330,6 +379,10 @@ final class PlayerEngine: NSObject, ObservableObject {
         } else if let currentID, let idx = queue.firstIndex(where: { $0.id == currentID }) {
             queueIndex = idx
             queuePosition = idx
+            clearPreparedNext()
+            plannedNextIndex = nil
+            plannedNextTrackId = nil
+            precacheNext()
         }
     }
 
@@ -385,13 +438,19 @@ final class PlayerEngine: NSObject, ObservableObject {
             return
         }
         pushHistory()
-        if playMode == .shuffle && queue.count > 1 {
+        if let planned = plannedNextIndex,
+           queue.indices.contains(planned),
+           queue[planned].id == plannedNextTrackId {
+            queueIndex = planned
+        } else if playMode == .shuffle && queue.count > 1 {
             var nextIndex = queueIndex
             while nextIndex == queueIndex { nextIndex = Int.random(in: 0..<queue.count) }
             queueIndex = nextIndex
         } else {
             queueIndex = (queueIndex + 1) % queue.count
         }
+        plannedNextIndex = nil
+        plannedNextTrackId = nil
         startCurrent()
     }
 
@@ -418,6 +477,9 @@ final class PlayerEngine: NSObject, ObservableObject {
     func stop() {
         generation += 1
         attemptCounter += 1 // 作废在途的换源/失败信号
+        clearPreparedNext()
+        plannedNextIndex = nil
+        plannedNextTrackId = nil
         teardownStream()
         playerNode.stop()
         isPlaying = false
@@ -492,6 +554,8 @@ final class PlayerEngine: NSObject, ObservableObject {
         waitingForCache = false
         cacheFailed = false
         userPausedWhileBuffering = false
+        progressiveRestarted = false
+        pendingProgressiveFeed = nil
         anchorPosition = 0
         anchorDate = nil
 
@@ -500,6 +564,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         if track.isCloud, let local = localFileURL(for: track) {
             AppLog.log("播放", "本地已有缓存,直接播本地 \(local.lastPathComponent)")
             track.url = local
+            track.formatInfo = (track.formatInfo ?? AudioFormatInfo())
+                .merged(with: LibraryManager.probeFormatInfo(
+                    url: local, duration: track.duration))
             queue[queueIndex] = track
             queueTracks = queue
             currentTrack = track
@@ -514,16 +581,152 @@ final class PlayerEngine: NSObject, ObservableObject {
         updateNowPlaying()
     }
 
-    /// 下一首是云端歌时提前下载缓存,轮到它时直接播本地/秒开
+    /// 预定下一首下标(顺序=下一首,随机=提前抽好,
+    /// 单曲循环=自己),无缝衔接靠它提前准备
+    private func plannedNext() -> Int? {
+        guard queue.count > 1 else { return nil }
+        if playMode == .repeatOne { return queueIndex }
+        if let planned = plannedNextIndex,
+           queue.indices.contains(planned),
+           queue[planned].id == plannedNextTrackId,
+           planned != queueIndex {
+            return planned
+        }
+        let next: Int
+        if playMode == .shuffle {
+            var candidate = queueIndex
+            while candidate == queueIndex {
+                candidate = Int.random(in: 0..<queue.count)
+            }
+            next = candidate
+        } else {
+            next = (queueIndex + 1) % queue.count
+        }
+        plannedNextIndex = next
+        plannedNextTrackId = queue[next].id
+        return next
+    }
+
+    private func clearPreparedNext() {
+        preparedNextTrackId = nil
+        preparedNextItem = nil
+        preparedNextLoader = nil
+        preparedNextFeed = nil
+        preparedNextFormat = nil
+        preparedLocalTrackId = nil
+        preparedLocalFile = nil
+        preparingNextId = nil
+    }
+
+    /// 下一首提前预缓存:云端歌排进缓存队列(当前歌缓存
+    /// 在前,串行不抢带宽),纯流模式下到临时目录/只取流
+    /// 预加载,保证切歌时至少缓存过 5% 能立刻出声。
     private func precacheNext() {
-        guard playMode == .sequence, queue.count > 1,
-              streamMode != .streamOnly else { return }
-        let nextTrack = queue[(queueIndex + 1) % queue.count]
-        guard nextTrack.isCloud, localFileURL(for: nextTrack) == nil else { return }
+        guard let nextIndex = plannedNext(),
+              nextIndex != queueIndex else { return }
+        let nextTrack = queue[nextIndex]
+        if !nextTrack.isCloud {
+            prepareNextIfPossible()
+            return
+        }
+        guard localFileURL(for: nextTrack) == nil else {
+            prepareNextIfPossible()
+            return
+        }
         if nextTrack.effectiveSource.isMultiSource {
-            multi?.cacheTrack(nextTrack, mode: streamMode, priority: false) { _ in }
-        } else if let qobuz, nextTrack.qobuzId != nil {
-            qobuz.cacheTrack(qTrack(from: nextTrack), priority: false) { _ in }
+            multi?.cacheTrack(nextTrack, mode: streamMode,
+                              priority: false,
+                              forceTemp: streamMode == .streamOnly,
+                              precache: true) { [weak self] _ in
+                Task { @MainActor in self?.prepareNextIfPossible() }
+            }
+        } else if let qobuz, nextTrack.qobuzId != nil,
+                  streamMode != .streamOnly {
+            qobuz.cacheTrack(qTrack(from: nextTrack), priority: false,
+                             precache: true) { [weak self] _ in
+                Task { @MainActor in self?.prepareNextIfPossible() }
+            }
+        }
+        prepareNextIfPossible()
+    }
+
+    /// 预加载下一首播放器:本地文件先打开 AVAudioFile,
+    /// 云端 feed 过 5% 先建好 AVPlayerItem 并预载 asset,
+    /// Qobuz 纯流提前取流建 item。切歌时直接换上,无停顿。
+    private func prepareNextIfPossible() {
+        guard let nextIndex = plannedNext(),
+              nextIndex != queueIndex else { return }
+        let nextTrack = queue[nextIndex]
+        if preparedNextTrackId == nextTrack.id
+            || preparedLocalTrackId == nextTrack.id {
+            return
+        }
+        if preparedNextTrackId != nil || preparedLocalTrackId != nil {
+            clearPreparedNext() // 预备的是别的歌,作废
+        }
+        // 本地文件(本地歌/云端已缓存):预打开文件
+        let localURL = nextTrack.isCloud
+            ? localFileURL(for: nextTrack)
+            : nextTrack.url
+        if let localURL {
+            if let file = try? AVAudioFile(forReading: localURL),
+               file.length > 0 {
+                preparedLocalTrackId = nextTrack.id
+                preparedLocalFile = file
+                AppLog.log("衔接", "下一首已预加载本地文件「\(nextTrack.title)」")
+            }
+            return
+        }
+        // 云端 feed 已过 5%:预建边播 item
+        let feed: ProgressiveFeed?
+        if nextTrack.effectiveSource.isMultiSource {
+            feed = multi?.progressiveFeed(key: nextTrack.id)
+        } else if let qid = nextTrack.qobuzId {
+            feed = qobuz?.progressiveFeed(trackId: qid)
+        } else {
+            feed = nil
+        }
+        if let feed, feed.isReady, !feed.isFailed {
+            let loader = ProgressiveResourceLoader(feed: feed)
+            let asset = AVURLAsset(url: loader.assetURL)
+            asset.resourceLoader.setDelegate(
+                loader, queue: DispatchQueue(label: "progressive-cache"))
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 10
+            asset.loadValuesAsynchronously(
+                forKeys: ["playable", "duration", "tracks"]) {}
+            preparedNextTrackId = nextTrack.id
+            preparedNextItem = item
+            preparedNextLoader = loader
+            preparedNextFeed = feed
+            AppLog.log("衔接", "下一首已预加载边播 item「\(nextTrack.title)」已写=\(feed.writtenBytes)B")
+            return
+        }
+        // Qobuz 纯流:提前取流地址建 item 预缓冲
+        if streamMode == .streamOnly, let qobuz,
+           let qid = nextTrack.qobuzId,
+           preparingNextId != nextTrack.id {
+            preparingNextId = nextTrack.id
+            let trackId = nextTrack.id
+            Task { @MainActor in
+                defer {
+                    if self.preparingNextId == trackId {
+                        self.preparingNextId = nil
+                    }
+                }
+                guard let (url, _, format) = try? await qobuz
+                    .streamURL(trackId: qid) else { return }
+                guard self.plannedNextTrackId == trackId,
+                      self.currentTrack?.id != trackId else { return }
+                let item = AVPlayerItem(url: url)
+                item.preferredForwardBufferDuration = 10
+                item.asset.loadValuesAsynchronously(
+                    forKeys: ["playable", "duration", "tracks"]) {}
+                self.preparedNextTrackId = trackId
+                self.preparedNextItem = item
+                self.preparedNextFormat = format
+                AppLog.log("衔接", "下一首已预加载 Qobuz 流 item")
+            }
         }
     }
 
@@ -548,12 +751,34 @@ final class PlayerEngine: NSObject, ObservableObject {
     // MARK: 本地播放
 
     private func startLocalTrack(_ track: Track, from startTime: TimeInterval, autoplay: Bool) {
-        guard let file = try? AVAudioFile(forReading: track.url), file.length > 0 else {
+        let preparedFile = preparedLocalTrackId == track.id
+            ? preparedLocalFile : nil
+        if preparedFile != nil {
+            AppLog.log("衔接", "用预加载的本地文件起播「\(track.title)」")
+            preparedLocalTrackId = nil
+            preparedLocalFile = nil
+        }
+        guard let file = preparedFile
+                ?? (try? AVAudioFile(forReading: track.url)),
+              file.length > 0 else {
             AppLog.error("播放", "本地文件打不开/解不了:\(track.url.lastPathComponent)")
             handleUnplayable(track)
             return
         }
         AppLog.log("播放", "本地播放 \(track.url.lastPathComponent) 采样率=\(Int(file.processingFormat.sampleRate))Hz 声道=\(file.processingFormat.channelCount) 起点=\(Int(startTime))s autoplay=\(autoplay ? "是" : "否")")
+        if currentTrack?.id == track.id,
+           currentTrack?.formatInfo?.fileSizeBytes == nil {
+            var updated = currentTrack ?? track
+            updated.formatInfo = (updated.formatInfo ?? AudioFormatInfo())
+                .merged(with: LibraryManager.probeFormatInfo(
+                    url: track.url, duration: track.duration))
+            currentTrack = updated
+            if queue.indices.contains(queueIndex),
+               queue[queueIndex].id == track.id {
+                queue[queueIndex] = updated
+                queueTracks = queue
+            }
+        }
         consecutiveFailures = 0
         audioFile = file
         duration = Double(file.length) / file.processingFormat.sampleRate
@@ -637,6 +862,33 @@ final class PlayerEngine: NSObject, ObservableObject {
         cacheFailed = false
         waitingForCache = false
         pendingProgressiveFeed = nil
+        // 无缝衔接:下一首已预加载好 item,直接换上起播,
+        // 同时照常挂缓存回调(下完切本地/失败换源)
+        if preparedNextTrackId == track.id,
+           let preparedItem = preparedNextItem {
+            let loader = preparedNextLoader
+            let feed = preparedNextFeed
+            var preparedTrack = track
+            if let format = preparedNextFormat {
+                preparedTrack.formatInfo =
+                    (preparedTrack.formatInfo ?? AudioFormatInfo())
+                    .merged(with: format)
+                updateQueueTrack(preparedTrack)
+            }
+            clearPreparedNext()
+            triedSources.insert(track.effectiveSource)
+            AppLog.log("衔接", "用预加载 item 无缝起播「\(track.title)」边播=\(loader != nil ? "是" : "否")")
+            isBuffering = true
+            startTimer()
+            progressiveLoader = loader
+            activeProgressiveFeed = feed
+            isProgressive = loader != nil
+            registerCacheForPrepared(preparedTrack, generation: gen,
+                                     attempt: attempt)
+            beginStreaming(item: preparedItem, generation: gen,
+                           attempt: attempt, progressive: loader != nil)
+            return
+        }
         triedSources.insert(track.effectiveSource)
         AppLog.log("播放", "云端播放「\(track.title)」音源=\(track.effectiveSource.label) 边听模式=\(streamMode.rawValue) 已试=\(triedSources.map(\.label).sorted().joined(separator: "/"))")
         if track.effectiveSource.isMultiSource {
@@ -783,16 +1035,27 @@ final class PlayerEngine: NSObject, ObservableObject {
 
             // 2) 同时拿流地址用 AVPlayer 边下边播
             do {
-                let (streamURL, formatId) = try await qobuz.streamURL(trackId: qid)
+                let (streamURL, formatId, streamFormat) =
+                    try await qobuz.streamURL(trackId: qid)
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
+                track.qualityText = formatId == "5" ? "MP3 320kbps" : "FLAC"
+                track.formatInfo = (track.formatInfo ?? AudioFormatInfo())
+                    .merged(with: streamFormat)
+                self.updateQueueTrack(track)
                 if self.isProgressive {
                     AppLog.log("播放", "Qobuz 已在边缓存边播,不另起流播")
                     return
                 }
+                // 缓存已过 5% 而回调还没到/丢了:直接边播,不等流
+                if let feed = qobuz.progressiveFeed(trackId: qid),
+                   feed.isReady, !feed.isFailed {
+                    AppLog.log("播放", "Qobuz 取流回来时缓存已过 5%,直接边播")
+                    self.offerProgressive(feed: feed, generation: gen,
+                                          attempt: attempt)
+                    return
+                }
                 AppLog.log("播放", "Qobuz 流地址拿到 format_id=\(formatId),开始流播")
-                track.qualityText = formatId == "5" ? "MP3 320kbps" : "FLAC"
-                self.currentTrack = track
                 self.beginStreaming(url: streamURL, generation: gen, attempt: attempt)
             } catch {
                 guard self.generation == gen, self.attemptCounter == attempt
@@ -826,6 +1089,73 @@ final class PlayerEngine: NSObject, ObservableObject {
         }
         updateQueueTrack(track)
         return track
+    }
+
+    /// 预加载起播后补挂缓存:下完切本地,失败且没出声换源。
+    /// 边播 feed 已在播,offerProgressive 会因 isProgressive 忽略。
+    private func registerCacheForPrepared(_ track: Track,
+                                          generation gen: Int,
+                                          attempt: Int) {
+        if track.effectiveSource.isMultiSource, let multi {
+            guard streamMode != .streamOnly
+                    || track.effectiveSource == .deezer
+                    || isProgressive else { return }
+            multi.cacheTrack(track, mode: streamMode, priority: true,
+                             forceTemp: streamMode == .streamOnly,
+                             onProgressive: { [weak self] feed in
+                Task { @MainActor in
+                    guard let self, self.generation == gen,
+                          self.attemptCounter == attempt,
+                          !self.cacheFailed else { return }
+                    self.offerProgressive(feed: feed, generation: gen,
+                                          attempt: attempt)
+                }
+            }) { [weak self] localURL in
+                Task { @MainActor in
+                    guard let self, self.generation == gen,
+                          self.attemptCounter == attempt else { return }
+                    self.cacheProgress = nil
+                    if let localURL {
+                        self.switchToLocalFile(localURL, trackKey: track.id)
+                    } else {
+                        self.cacheFailed = true
+                        if !self.streamDidStartPlaying {
+                            self.handleSourceFailure(
+                                track, generation: gen, attempt: attempt)
+                        }
+                    }
+                }
+            }
+            cacheProgress = multi.cacheFraction(key: track.id) ?? 0
+        } else if let qobuz, let qid = track.qobuzId,
+                  streamMode != .streamOnly {
+            qobuz.cacheTrack(qTrack(from: track), priority: true,
+                             onProgressive: { [weak self] feed in
+                Task { @MainActor in
+                    guard let self, self.generation == gen,
+                          self.attemptCounter == attempt,
+                          !self.cacheFailed else { return }
+                    self.offerProgressive(feed: feed, generation: gen,
+                                          attempt: attempt)
+                }
+            }) { [weak self] localURL in
+                Task { @MainActor in
+                    guard let self, self.generation == gen,
+                          self.attemptCounter == attempt else { return }
+                    self.cacheProgress = nil
+                    if let localURL {
+                        self.switchToLocalFile(localURL, trackKey: track.id)
+                    } else {
+                        self.cacheFailed = true
+                        if !self.streamDidStartPlaying {
+                            self.handleSourceFailure(
+                                track, generation: gen, attempt: attempt)
+                        }
+                    }
+                }
+            }
+            cacheProgress = qobuz.cacheFraction(forTrackId: qid) ?? 0
+        }
     }
 
     /// 多音源(私人服务器/Tidal/Deezer)边下边播:和 Qobuz
@@ -882,6 +1212,8 @@ final class PlayerEngine: NSObject, ObservableObject {
                 else { return }
                 var updated = track
                 updated.qualityText = info.quality
+                updated.formatInfo = (updated.formatInfo ?? AudioFormatInfo())
+                    .merged(with: info.formatInfo)
                 self.updateQueueTrack(updated)
                 if self.isProgressive {
                     // 已拼到 5% 边缓存边播,不再等整首/另起流播
@@ -900,6 +1232,14 @@ final class PlayerEngine: NSObject, ObservableObject {
                     }
                     self.waitingForCache = true
                     self.isBuffering = true
+                    // 等待期间缓存可能已过 5%(回调竞态):立刻边播
+                    if let feed = multi.progressiveFeed(key: track.id),
+                       feed.isReady, !feed.isFailed {
+                        AppLog.log("播放", "DASH 取流回来时缓存已过 5%,直接边播")
+                        self.offerProgressive(feed: feed, generation: gen,
+                                              attempt: attempt)
+                        return
+                    }
                     if self.streamMode == .streamOnly, !self.cacheFailed {
                         multi.cacheTrack(track, mode: self.streamMode,
                                          priority: true,
@@ -942,6 +1282,13 @@ final class PlayerEngine: NSObject, ObservableObject {
                 }
                 // HLS(Tidal EMU 的 .m3u8)和直链一样直接给
                 // AVPlayer,原生支持;下载侧另走拼分段
+                if let feed = multi.progressiveFeed(key: track.id),
+                   feed.isReady, !feed.isFailed {
+                    AppLog.log("播放", "取流回来时缓存已过 5%,直接边播不走流")
+                    self.offerProgressive(feed: feed, generation: gen,
+                                          attempt: attempt)
+                    return
+                }
                 AppLog.log("播放", "\(track.effectiveSource.label)流地址拿到 \(info.quality) kind=\(info.kind == .hls ? "HLS" : "直链") ext=\(info.ext),开始流播")
                 self.beginStreaming(url: info.url, generation: gen, attempt: attempt)
             } catch {
@@ -1103,19 +1450,41 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// 存着,流失败/没出声降级时接上,不用等整首缓存完
     private func offerProgressive(feed: ProgressiveFeed,
                                   generation gen: Int, attempt: Int) {
-        pendingProgressiveFeed = feed
-        if streamPlayer == nil || waitingForCache {
-            beginProgressive(feed: feed, generation: gen, attempt: attempt)
-        } else {
-            AppLog.log("播放", "已缓存到 5%,流播在试,先存 feed 备用")
+        guard generation == gen, attemptCounter == attempt,
+              !cacheFailed, !feed.isFailed else {
+            AppLog.warn("播放", "边播 feed 被拒(gen/attempt 不符或缓存已失败) 已写=\(feed.writtenBytes)B")
+            return
         }
+        if isProgressive {
+            AppLog.log("播放", "已在边缓存边播,feed 重复通知忽略")
+            return
+        }
+        if streamDidStartPlaying {
+            // 流已经出声,不打断;存着万一后面断了再接
+            pendingProgressiveFeed = feed
+            AppLog.log("播放", "已缓存到 5%,流播已出声,不打断")
+            return
+        }
+        // 流播还没出声(在试/在等/根本没起):缓存到 5% 就
+        // 抢占起播,不再存 pending 干等流失败或 15 秒超时——
+        // 这正是实机缓存 27% 还 0:00 的主因之一。
+        if streamPlayer != nil {
+            AppLog.log("播放", "缓存到 5%,流播未出声,抢占边播")
+            teardownStream()
+        }
+        pendingProgressiveFeed = feed
+        beginProgressive(feed: feed, generation: gen, attempt: attempt)
     }
 
     private func beginProgressive(feed: ProgressiveFeed,
                                   generation gen: Int, attempt: Int) {
-        guard streamPlayer == nil else { return }
+        guard streamPlayer == nil else {
+            AppLog.warn("AVPlayer", "边播起播被拒:已有 streamPlayer(已写=\(feed.writtenBytes)B)")
+            return
+        }
         pendingProgressiveFeed = nil
-        AppLog.log("AVPlayer", "边缓存边播起播 已拼 \(feed.writtenBytes)B/估算 \(feed.estimatedBytes)B")
+        activeProgressiveFeed = feed
+        AppLog.log("AVPlayer", "边缓存边播起播 已写 \(feed.writtenBytes)B/阈值 \(feed.readyThreshold)B/估算 \(feed.estimatedBytes)B ext=\(feed.ext)")
         let loader = ProgressiveResourceLoader(feed: feed)
         progressiveLoader = loader
         isProgressive = true
@@ -1124,7 +1493,8 @@ final class PlayerEngine: NSObject, ObservableObject {
             loader, queue: DispatchQueue(label: "progressive-cache"))
         waitingForCache = false
         beginStreaming(item: AVPlayerItem(asset: asset),
-                       generation: gen, attempt: attempt)
+                       generation: gen, attempt: attempt,
+                       progressive: true)
     }
 
     private func beginStreaming(url: URL, generation gen: Int, attempt: Int) {
@@ -1134,9 +1504,12 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     private func beginStreaming(item: AVPlayerItem,
-                                generation gen: Int, attempt: Int) {
+                                generation gen: Int, attempt: Int,
+                                progressive: Bool = false) {
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = true
+        // 边播时只有约 5% 数据,automaticallyWaits 会等攒够
+        // 缓冲才出声,看着像没起播;关掉并立即播放
+        player.automaticallyWaitsToMinimizeStalling = !progressive
         streamPlayer = player
         streamItem = item
         streamStartedAt = Date()
@@ -1210,8 +1583,12 @@ final class PlayerEngine: NSObject, ObservableObject {
 
         try? AVAudioSession.sharedInstance().setActive(true)
         if !userPausedWhileBuffering {
-            AppLog.log("AVPlayer", "play() 已调用")
-            player.play()
+            AppLog.log("AVPlayer", "play() 已调用\(progressive ? "(边播立即播放)" : "")")
+            if progressive {
+                player.playImmediately(atRate: 1)
+            } else {
+                player.play()
+            }
             isPlaying = true
             anchorPosition = currentTime
             anchorDate = Date()
@@ -1234,6 +1611,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         waitingForCache = false
         fallbackStatus = nil
         track.url = localURL
+        track.formatInfo = (track.formatInfo ?? AudioFormatInfo())
+            .merged(with: LibraryManager.probeFormatInfo(
+                url: localURL, duration: track.duration))
         if queue.indices.contains(queueIndex) {
             queue[queueIndex] = track
             queueTracks = queue
@@ -1256,6 +1636,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         streamPlayer = nil
         streamItem = nil
         progressiveLoader = nil
+        activeProgressiveFeed = nil
         isProgressive = false
         streamStartedAt = nil
         streamDidStartPlaying = false
@@ -1304,6 +1685,12 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     private func tick() {
+        // 无缝衔接:定期看下一首能不能预加载了(feed 过 5%/
+        // 缓存下完/本地文件),切歌前备好
+        if Date().timeIntervalSince(lastPrepareCheck) > 2 {
+            lastPrepareCheck = Date()
+            prepareNextIfPossible()
+        }
         // 云端:更新缓存进度;流播出声后关掉缓冲状态;超时没出声降级等缓存
         if let track = currentTrack, track.isCloud {
             let fraction: Double?
@@ -1316,6 +1703,34 @@ final class PlayerEngine: NSObject, ObservableObject {
             }
             if let fraction {
                 cacheProgress = fraction
+            }
+            // 5% 起播兜底轮询:回调万一丢了/竞态错过,
+            // 这里每 0.1 秒查 feed,过阈值立刻起播;
+            // 没过阈值但进度已过 5% 时限频记诊断日志,
+            // 能看出卡在写盘/阈值/队列哪一步。
+            if !streamDidStartPlaying, !isProgressive, !cacheFailed,
+               isBuffering || waitingForCache {
+                let feed: ProgressiveFeed?
+                if track.effectiveSource.isMultiSource {
+                    feed = multi?.progressiveFeed(key: track.id)
+                } else if let qid = track.qobuzId {
+                    feed = qobuz?.progressiveFeed(trackId: qid)
+                } else {
+                    feed = nil
+                }
+                if let feed, feed.isReady, !feed.isFailed {
+                    AppLog.log("播放", "tick 兜底:缓存已过 5%(进度=\(Int((cacheProgress ?? 0) * 100))% 已写=\(feed.writtenBytes)B),起播")
+                    offerProgressive(feed: feed, generation: generation,
+                                     attempt: attemptCounter)
+                } else if (cacheProgress ?? 0) >= 0.05,
+                          Date().timeIntervalSince(lastProgressivePollLog) > 2 {
+                    lastProgressivePollLog = Date()
+                    if let feed {
+                        AppLog.warn("播放", "缓存进度 \(Int((cacheProgress ?? 0) * 100))% 未起播:已写=\(feed.writtenBytes)B 阈值=\(feed.readyThreshold)B 估算=\(feed.estimatedBytes)B 完成=\(feed.isFinished ? "是" : "否") waiting=\(waitingForCache ? "是" : "否") streamPlayer=\(streamPlayer == nil ? "无" : "有")")
+                    } else {
+                        AppLog.warn("播放", "缓存进度 \(Int((cacheProgress ?? 0) * 100))% 未起播:没有 feed(下载还没开始?队列被占) waiting=\(waitingForCache ? "是" : "否")")
+                    }
+                }
             }
         }
         if let streamPlayer, let item = streamItem {
@@ -1334,16 +1749,26 @@ final class PlayerEngine: NSObject, ObservableObject {
             if itemDuration.isFinite, itemDuration > 0 {
                 duration = itemDuration
             }
+            let noSoundLimit: TimeInterval = isProgressive ? 8 : 15
             if !streamDidStartPlaying, let started = streamStartedAt,
-               Date().timeIntervalSince(started) > 15 {
-                AppLog.warn("AVPlayer", "15 秒没出声,降级(模式=\(streamMode.rawValue) cacheFailed=\(cacheFailed ? "是" : "否"))")
+               Date().timeIntervalSince(started) > noSoundLimit {
+                AppLog.warn("AVPlayer", "\(Int(noSoundLimit)) 秒没出声,降级(边播=\(isProgressive ? "是" : "否") 模式=\(streamMode.rawValue) cacheFailed=\(cacheFailed ? "是" : "否"))")
                 // 15 秒还没出声(多半是流格式/网络问题):降级等缓存;
                 // 纯流媒体或缓存已失败没得等,走兜底链换下一家
                 let timedOutTrack = currentTrack
                 let pendingFeed = pendingProgressiveFeed
                 let wasProgressive = isProgressive
+                let activeFeed = activeProgressiveFeed
                 teardownStream()
-                if let pendingFeed, !cacheFailed, !wasProgressive {
+                if wasProgressive, !progressiveRestarted,
+                   let activeFeed, !activeFeed.isFailed, !cacheFailed {
+                    // 边播 item 卡住没出声:换新 loader/item 重起一次
+                    progressiveRestarted = true
+                    AppLog.warn("播放", "边播无声,重启一次 已写=\(activeFeed.writtenBytes)B 完成=\(activeFeed.isFinished ? "是" : "否")")
+                    beginProgressive(feed: activeFeed,
+                                     generation: generation,
+                                     attempt: attemptCounter)
+                } else if let pendingFeed, !cacheFailed, !wasProgressive {
                     AppLog.log("播放", "流播超时,接上已缓存 5% 的边播")
                     beginProgressive(feed: pendingFeed,
                                      generation: generation,
