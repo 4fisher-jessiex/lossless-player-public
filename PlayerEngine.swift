@@ -755,12 +755,53 @@ final class PlayerEngine: NSObject, ObservableObject {
                 let info = try await MultiSourceService.streamInfo(for: track)
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
-                // HLS(Tidal EMU 的 .m3u8)和直链一样直接给
-                // AVPlayer,原生支持;下载侧另走拼分段
-                AppLog.log("播放", "\(track.effectiveSource.label)流地址拿到 \(info.quality) kind=\(info.kind == .hls ? "HLS" : "直链") ext=\(info.ext),开始流播")
                 var updated = track
                 updated.qualityText = info.quality
                 self.updateQueueTrack(updated)
+                if info.kind == .dash {
+                    // DASH AVPlayer 播不了:等下载拼完切本地。
+                    // 纯流模式没启动缓存,补一个临时下载
+                    AppLog.log("播放", "\(track.effectiveSource.label) 是 DASH,等缓存拼完播本地")
+                    if self.cacheFailed {
+                        // 缓存已先失败,别干等
+                        self.handleSourceFailure(track, generation: gen,
+                                                 attempt: attempt)
+                        return
+                    }
+                    self.waitingForCache = true
+                    self.isBuffering = true
+                    if self.streamMode == .streamOnly, !self.cacheFailed {
+                        multi.cacheTrack(track, mode: self.streamMode,
+                                         priority: true,
+                                         forceTemp: true) { [weak self] localURL in
+                            Task { @MainActor in
+                                guard let self, self.generation == gen,
+                                      self.attemptCounter == attempt
+                                else { return }
+                                self.cacheProgress = nil
+                                if let localURL {
+                                    AppLog.log("播放", "DASH 临时下载拼完,切本地 \(localURL.lastPathComponent)")
+                                    self.switchToLocalFile(localURL,
+                                                           trackKey: track.id)
+                                } else {
+                                    AppLog.warn("播放", "DASH 临时下载失败 原因=\(self.multi?.lastFailure[track.id] ?? "(无)")")
+                                    self.cacheFailed = true
+                                    if self.waitingForCache {
+                                        self.handleSourceFailure(
+                                            track, generation: gen,
+                                            attempt: attempt)
+                                    }
+                                }
+                            }
+                        }
+                        self.cacheProgress =
+                            multi.cacheFraction(key: track.id) ?? 0
+                    }
+                    return
+                }
+                // HLS(Tidal EMU 的 .m3u8)和直链一样直接给
+                // AVPlayer,原生支持;下载侧另走拼分段
+                AppLog.log("播放", "\(track.effectiveSource.label)流地址拿到 \(info.quality) kind=\(info.kind == .hls ? "HLS" : "直链") ext=\(info.ext),开始流播")
                 self.beginStreaming(url: info.url, generation: gen, attempt: attempt)
             } catch {
                 guard self.generation == gen, self.attemptCounter == attempt
