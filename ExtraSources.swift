@@ -484,7 +484,7 @@ struct Blowfish {
             p[i] = l
             p[i + 1] = r
         }
-        for i in stride(from: 0, to 1024, by: 2) {
+        for i in stride(from: 0, to: 1024, by: 2) {
             (l, r) = encrypt(l, r)
             s[i] = l
             s[i + 1] = r
