@@ -9,11 +9,18 @@ import SwiftUI
 //   播放 GET /v1/tracks/{id}/playbackinfopostpaywall
 //     ?countryCode=&audioquality=HI_RES_LOSSLESS|LOSSLESS|HIGH
 //     &playbackmode=STREAM&assetpresentation=FULL,Bearer access token。
-//   manifest 是 base64:BTS(JSON,urls 直链)或 DASH(XML 分片)。
-//   DASH 分片 AVPlayer 播不了、单文件下载也拼不了;Hi-Res 还常
-//   给 FLAC-in-MP4 容器,AVPlayer 同样解不了(实机缓存 0% 卡死)。
-//   所以优先 LOSSLESS(CD FLAC,BTS 裸直链),Hi-Res 只在确认
-//   是 BTS 裸直链时才用,DASH/MP4 容器立刻降档。
+//   manifest 是 base64:BTS(JSON,urls 直链)、EMU(JSON,urls[0]
+//   是 HLS .m3u8)或 DASH(XML 分片)。实机日志(2026-12-18)
+//   定性:LOSSLESS 给 EMU,manifestMimeType=
+//   application/vnd.tidal.emu,内层 mimeType=
+//   application/vnd.apple.mpegurl,urls[0] 是 759B 的 m3u8
+//   播放列表——之前把 m3u8 当音频文件下载,校验必失败。
+//   EMU/HLS 处理:流播把 m3u8 直接给 AVPlayer(HLS 原生
+//   支持);下载/缓存解析播放列表,init 段+分段依次拼接成
+//   .m4a(见 MultiSourceStore.downloadHLS)。
+//   DASH 分片 AVPlayer 播不了、单文件下载也拼不了;直链
+//   FLAC-in-MP4 容器 AVPlayer 同样解不了(实机缓存 0% 卡死),
+//   那种仍降档。所以优先 LOSSLESS,Hi-Res 次之。
 // - Deezer:deemix / streamrip 的 gw-light + media get_url:
 //   搜索走公开 api.deezer.com/search(免登录,但本 App 只在
 //   填了 ARL 后才显示 Deezer 分区);播放/下载用 ARL cookie 调
@@ -248,12 +255,11 @@ enum TidalService {
         }
     }
 
-    /// 播放/下载直链:LOSSLESS(CD FLAC,BTS 直链最稳)优先,
-    /// HI_RES_LOSSLESS 次之——实机卡死过:Hi-Res 常给 DASH 分片,
-    /// 或 FLAC-in-MP4 容器 AVPlayer 解不了、缓存一直 0%。
-    /// 只接受 BTS 直链 manifest;DASH/MP4 容器立刻降档重试。
-    /// 返回 (直链, 音质文字, 扩展名)
-    static func streamURL(for track: Track) async throws -> (URL, String, String) {
+    /// 播放/下载地址:LOSSLESS 优先,HI_RES_LOSSLESS 次之。
+    /// 接受两种 manifest:BTS 直链(kind=.direct)和 EMU/HLS
+    /// (kind=.hls,urls[0] 是 .m3u8,流播给 AVPlayer、下载
+    /// 拼分段);DASH 和直链 FLAC-in-MP4 仍降档重试。
+    static func streamInfo(for track: Track) async throws -> StreamInfo {
         guard let creds = await credentials(), creds.isValid,
               let id = track.sourceId else {
             AppLog.warn("Tidal", "取流跳过:没填 token 或曲目缺 id")
@@ -302,29 +308,40 @@ enum TidalService {
                   let first = urls.first, let url = URL(string: first),
                   first.hasPrefix("http")
             else {
-                AppLog.warn("Tidal", "档位 \(quality) manifest 不是 BTS 直链(mime=\(mime)),降档")
+                AppLog.warn("Tidal", "档位 \(quality) manifest 不是 BTS/EMU(mime=\(mime)),降档")
                 continue
-            } // 不是 BTS 直链:降一档再试
+            } // 不是 BTS/EMU:降一档再试
             let codec = (ExtraJSON.string(manifest["codecs"]) ?? "").lowercased()
             let manifestMime =
                 (ExtraJSON.string(manifest["mimeType"]) ?? "").lowercased()
             AppLog.log("Tidal", "档位 \(quality) manifest codec=\(codec.isEmpty ? "(空)" : codec) mimeType=\(manifestMime.isEmpty ? "(空)" : manifestMime) urls=\(urls.count)")
-            // FLAC 装在 MP4 容器里 AVPlayer 解不了(实机缓存 0% 卡死),
-            // 这种也当拿不到,降档找裸 FLAC/AAC 直链
-            if manifestMime.contains("mp4") && codec.contains("flac") {
-                AppLog.warn("Tidal", "档位 \(quality) 是 FLAC-in-MP4,AVPlayer 解不了,降档")
+            // EMU/HLS:内层 mimeType 是 mpegurl,或地址本身是
+            // .m3u8。m3u8 不是音频文件,绝不能当直链下载;
+            // 标 kind=.hls,流播给 AVPlayer、下载拼分段。
+            let isHLS = manifestMime.contains("mpegurl")
+                || url.pathExtension.lowercased() == "m3u8"
+            // 直链 FLAC 装在 MP4 容器里 AVPlayer 解不了(实机
+            // 缓存 0% 卡死),当拿不到降档;HLS 里的 fMP4 分段
+            // 不在此列(AVPlayer 原生 HLS、下载拼接 .m4a)
+            if !isHLS, manifestMime.contains("mp4"), codec.contains("flac") {
+                AppLog.warn("Tidal", "档位 \(quality) 是 FLAC-in-MP4 直链,AVPlayer 解不了,降档")
                 continue
             }
+            // EMU 的 codecs 常为空,按档位判 FLAC
             let isFLAC = codec.contains("flac")
                 || manifestMime.contains("flac")
+                || quality == "LOSSLESS" || quality == "HI_RES_LOSSLESS"
             let label: String
             switch quality {
             case "HI_RES_LOSSLESS": label = "Tidal · Hi-Res FLAC"
             case "LOSSLESS": label = "Tidal · FLAC"
             default: label = "Tidal · AAC 320k"
             }
-            AppLog.log("Tidal", "取流成功 \(label) ext=\(isFLAC ? "flac" : "m4a") \(AppLog.url(url))")
-            return (url, label, isFLAC ? "flac" : "m4a")
+            // HLS 拼出来是 fMP4 容器,落盘 .m4a;直链 FLAC 落 .flac
+            let ext = isHLS ? "m4a" : (isFLAC ? "flac" : "m4a")
+            AppLog.log("Tidal", "取流成功 \(label) kind=\(isHLS ? "HLS" : "直链") ext=\(ext) \(AppLog.url(url))")
+            return StreamInfo(url: url, quality: label, ext: ext,
+                              kind: isHLS ? .hls : .direct)
         }
         AppLog.error("Tidal", "三档全拿不到播放地址(token 过期/没会员/地区限制?)")
         throw MultiSourceError.unplayable(
