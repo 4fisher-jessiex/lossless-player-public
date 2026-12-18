@@ -58,3 +58,4 @@ Qobuz app 凭证不入库:CI 从 GitHub Secrets(`QOBUZ_APP_ID` / `QOBUZ_APP_SECR
 - 均衡器竖向滑杆是旋转 90° 的横向 Slider,手势方向实机确认。
 - 无专辑封面时显示占位图标;无歌词时有提示文案。
 - 未做:播放列表、文件夹浏览、淡入淡出、无缝播放、桌面小组件。
+
