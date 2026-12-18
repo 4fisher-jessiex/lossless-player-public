@@ -305,21 +305,32 @@ actor DeezerSession {
         let userId: String
     }
 
-    func info(arl: String) async -> Info? {
+    /// 抛错带步骤名:界面能显示卡在 getUserData 哪一步,
+    /// 不再所有失败都吞成 nil 显示缓存 0%。
+    func info(arl: String) async throws -> Info {
         if let checkForm, let licenseToken, let userId {
             return Info(checkForm: checkForm, licenseToken: licenseToken,
                         canLossless: canLossless, userId: userId)
         }
-        guard let dict = await DeezerService.gwLight(
-            method: "deezer.getUserData", apiToken: "", arl: arl, body: [:]),
-            let results = dict["results"] as? [String: Any],
-            let form = ExtraJSON.string(results["checkForm"]),
-            let user = results["USER"] as? [String: Any],
-            let options = user["OPTIONS"] as? [String: Any],
-            let license = ExtraJSON.string(options["license_token"])
-        else { return nil }
+        let dict = try await DeezerService.gwLight(
+            method: "deezer.getUserData", apiToken: "", arl: arl, body: [:],
+            step: "Deezer 登录校验(getUserData)")
+        guard let results = dict["results"] as? [String: Any],
+              let form = ExtraJSON.string(results["checkForm"]),
+              let user = results["USER"] as? [String: Any] else {
+            throw MultiSourceError.unplayable(
+                "Deezer 登录校验失败:返回里没有 checkForm,ARL 可能不对")
+        }
         let uid = ExtraJSON.string(user["USER_ID"]) ?? "0"
-        guard uid != "0" else { return nil } // ARL 无效/过期
+        guard uid != "0" else {
+            throw MultiSourceError.unplayable(
+                "Deezer ARL 无效或过期,重新填一下")
+        }
+        guard let options = user["OPTIONS"] as? [String: Any],
+              let license = ExtraJSON.string(options["license_token"]) else {
+            throw MultiSourceError.unplayable(
+                "Deezer 登录校验失败:账号没有 license_token(可能不是 Premium)")
+        }
         let quality = options["web_sound_quality"] as? [String: Any]
         let lossless = ExtraJSON.bool(quality?["lossless"])
             || ExtraJSON.bool(options["web_lossless"])
@@ -337,9 +348,12 @@ enum DeezerService {
         await MainActor.run { ExtraSourceStore.shared.deezerARL }
     }
 
-    /// gw-light 调用:POST,ARL cookie,body 是 JSON
+    /// gw-light 调用:POST,ARL cookie,body 是 JSON。
+    /// 15 秒超时;网络/HTTP/gw error 都抛带步骤名的错,
+    /// 不吞成 nil(吞了界面只会一直显示缓存 0%)。
     static func gwLight(method: String, apiToken: String, arl: String,
-                        body: [String: Any]) async -> [String: Any]? {
+                        body: [String: Any], step: String) async throws
+        -> [String: Any] {
         var comps = URLComponents(string: "https://www.deezer.com/ajax/gw-light.php")!
         comps.queryItems = [
             URLQueryItem(name: "method", value: method),
@@ -347,23 +361,52 @@ enum DeezerService {
             URLQueryItem(name: "api_version", value: "1.0"),
             URLQueryItem(name: "api_token", value: apiToken),
         ]
-        guard let url = comps.url else { return nil }
+        guard let url = comps.url else {
+            throw MultiSourceError.unplayable("\(step):地址拼不出来")
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
         request.setValue("arl=\(arl)", forHTTPHeaderField: "Cookie")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://www.deezer.com/", forHTTPHeaderField: "Referer")
+        request.setValue(MultiSourceService.browserUA,
+                         forHTTPHeaderField: "User-Agent")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return ExtraJSON.dict(data)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            let timedOut = (error as? URLError)?.code == .timedOut
+            throw MultiSourceError.unplayable(
+                timedOut ? "\(step)超时(15 秒没响应),检查网络/代理"
+                         : "\(step)网络失败:\(error.localizedDescription)")
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            throw MultiSourceError.unplayable("\(step)失败:HTTP \(status)")
+        }
+        guard let dict = ExtraJSON.dict(data) else {
+            throw MultiSourceError.unplayable("\(step)失败:返回不是 JSON")
+        }
+        // gw-light 业务错误在 error 字段(空数组/空字典算没错)
+        if let gwError = dict["error"] {
+            let hasError = (gwError as? [String: Any])?.isEmpty == false
+                || (gwError as? [Any])?.isEmpty == false
+                || (gwError as? String).map { !$0.isEmpty } == true
+            if hasError {
+                throw MultiSourceError.unplayable(
+                    "\(step)失败:Deezer 返回错误(ARL 过期或请求被拒)")
+            }
+        }
+        return dict
     }
 
     /// 测试 ARL:返回用户 id,无效返回 nil
     static func validate(arl: String) async -> String? {
         await DeezerSession.shared.reset()
-        return await DeezerSession.shared.info(arl: arl)?.userId
+        return try? await DeezerSession.shared.info(arl: arl).userId
     }
 
     /// 搜索走公开接口(免登录);分区只在填了 ARL 后出现
@@ -409,61 +452,111 @@ enum DeezerService {
     }
 
     /// 拿加密文件下载地址:getUserData -> song.getData(TRACK_TOKEN)
-    /// -> media get_url(formats 依次 FLAC/MP3_320/MP3_128 一次请求)
+    /// -> media get_url。每步 15 秒超时、抛带步骤名的错;
+    /// get_url 先一次要 FLAC/MP3_320/MP3_128,被拒(没无损权限
+    /// 时整单报错)就逐档降:MP3_320 -> MP3_128 单独再要。
     static func downloadInfo(for track: Track) async throws -> DownloadInfo {
         guard let arl = await arl(), let id = track.sourceId else {
             throw MultiSourceError.unplayable("Deezer 还没填 ARL,去设置里填")
         }
-        guard let session = await DeezerSession.shared.info(arl: arl) else {
-            throw MultiSourceError.unplayable("Deezer ARL 无效或过期,重新填一下")
-        }
-        guard let songDict = await gwLight(
+        let session = try await DeezerSession.shared.info(arl: arl)
+        let songDict = try await gwLight(
             method: "song.getData", apiToken: session.checkForm, arl: arl,
-            body: ["sng_id": id]),
-            let results = songDict["results"] as? [String: Any],
-            let trackToken = ExtraJSON.string(results["TRACK_TOKEN"])
-        else {
-            throw MultiSourceError.unplayable("Deezer 拿不到这首歌的播放凭证")
+            body: ["sng_id": Int(id) ?? id],
+            step: "Deezer 取歌曲凭证(song.getData)")
+        guard let results = songDict["results"] as? [String: Any] else {
+            throw MultiSourceError.unplayable(
+                "Deezer 取歌曲凭证失败:返回里没有 results")
         }
-        let formats: [[String: String]] = [
-            ["cipher": "BF_CBC_STRIPE", "format": "FLAC"],
-            ["cipher": "BF_CBC_STRIPE", "format": "MP3_320"],
-            ["cipher": "BF_CBC_STRIPE", "format": "MP3_128"],
-        ]
+        // TRACK_TOKEN 正常在 results 顶层;个别曲目在 DATA 里
+        let trackToken = ExtraJSON.string(results["TRACK_TOKEN"])
+            ?? (results["DATA"] as? [String: Any])
+                .flatMap { ExtraJSON.string($0["TRACK_TOKEN"]) }
+        guard let trackToken else {
+            throw MultiSourceError.unplayable(
+                "Deezer 取歌曲凭证失败:没有 TRACK_TOKEN(地区限制或已下架)")
+        }
+        var lastError = "Deezer 拿下载地址失败"
+        for formats in [["FLAC", "MP3_320", "MP3_128"],
+                        ["MP3_320", "MP3_128"], ["MP3_128"]] {
+            do {
+                return try await mediaURL(licenseToken: session.licenseToken,
+                                          trackToken: trackToken,
+                                          formats: formats)
+            } catch let error as MultiSourceError {
+                if case .unplayable(let message) = error {
+                    lastError = message
+                }
+            }
+        }
+        throw MultiSourceError.unplayable(lastError)
+    }
+
+    /// media.deezer.com get_url 一次请求,失败抛带步骤名的错
+    private static func mediaURL(licenseToken: String, trackToken: String,
+                                 formats: [String]) async throws
+        -> DownloadInfo {
         let payload: [String: Any] = [
-            "license_token": session.licenseToken,
-            "media": [["type": "FULL", "formats": formats]],
+            "license_token": licenseToken,
+            "media": [["type": "FULL",
+                       "formats": formats.map {
+                           ["cipher": "BF_CBC_STRIPE", "format": $0]
+                       }]],
             "track_tokens": [trackToken],
         ]
-        var request = URLRequest(url: URL(string: "https://media.deezer.com/v1/get_url")!)
+        var request = URLRequest(
+            url: URL(string: "https://media.deezer.com/v1/get_url")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://www.deezer.com/", forHTTPHeaderField: "Origin")
         request.setValue("https://www.deezer.com/", forHTTPHeaderField: "Referer")
+        request.setValue(MultiSourceService.browserUA,
+                         forHTTPHeaderField: "User-Agent")
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let dict = ExtraJSON.dict(data),
-              let first = (dict["data"] as? [[String: Any]])?.first
-        else {
-            throw MultiSourceError.unplayable("Deezer 拿不到下载地址")
+        let step = "Deezer 拿下载地址(get_url \(formats.first ?? ""))"
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            let timedOut = (error as? URLError)?.code == .timedOut
+            throw MultiSourceError.unplayable(
+                timedOut ? "\(step)超时(15 秒没响应),检查网络/代理"
+                         : "\(step)网络失败:\(error.localizedDescription)")
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            throw MultiSourceError.unplayable("\(step)失败:HTTP \(status)")
+        }
+        guard let dict = ExtraJSON.dict(data),
+              let first = (dict["data"] as? [[String: Any]])?.first else {
+            throw MultiSourceError.unplayable(
+                "\(step)失败:返回里没有 data")
         }
         if let errors = first["errors"] as? [[String: Any]], !errors.isEmpty {
-            // 2002 = 地区/版权限制;其余多半是没对应音质权限
+            let code = errors.first
+                .flatMap { ExtraJSON.int($0["code"]) } ?? 0
+            // 2002 = 地区/版权限制;其余多半是没对应音质权限,上层降档
             throw MultiSourceError.unplayable(
-                "Deezer 这首播不了(地区限制或账号没这个音质权限)")
+                code == 2002
+                    ? "Deezer 这首地区限制播不了(错误 2002)"
+                    : "\(step)被拒(错误 \(code),账号可能没这个音质权限)")
         }
         guard let media = (first["media"] as? [[String: Any]])?.first,
               let sources = media["sources"] as? [[String: Any]],
-              let urlString = sources.first.flatMap({ ExtraJSON.string($0["url"]) }),
-              let url = URL(string: urlString)
-        else {
-            throw MultiSourceError.unplayable("Deezer 拿不到下载地址")
+              let urlString = sources.first
+                  .flatMap({ ExtraJSON.string($0["url"]) }),
+              urlString.hasPrefix("http"),
+              let url = URL(string: urlString) else {
+            throw MultiSourceError.unplayable(
+                "\(step)失败:返回里没有下载链接")
         }
-        let format = ExtraJSON.string(media["format"]) ?? "MP3_128"
+        let format = ExtraJSON.string(media["format"])
+            ?? formats.first ?? "MP3_128"
         return DownloadInfo(url: url, format: format)
     }
+
 }
 
 // MARK: - Blowfish(纯 Swift,Deezer 条纹解密用)
@@ -544,7 +637,9 @@ struct Blowfish {
 
     /// CBC 解密一整块(长度须为 8 的倍数),IV 固定 00 01 … 07
     func decryptCBC(_ data: Data) -> Data {
-        var out = Data(capacity: data.count)
+        // 先攒字节数组再转 Data:逐 8 字节 append Data 几十 MB 会很慢
+        var outBytes: [UInt8] = []
+        outBytes.reserveCapacity(data.count)
         var prevL: UInt32 = 0x00010203
         var prevR: UInt32 = 0x04050607
         let bytes = [UInt8](data)
@@ -561,7 +656,7 @@ struct Blowfish {
             let (dl, dr) = decrypt(cl, cr)
             let pl = dl ^ prevL
             let pr = dr ^ prevR
-            out.append(contentsOf: [
+            outBytes.append(contentsOf: [
                 UInt8((pl >> 24) & 0xFF), UInt8((pl >> 16) & 0xFF),
                 UInt8((pl >> 8) & 0xFF), UInt8(pl & 0xFF),
                 UInt8((pr >> 24) & 0xFF), UInt8((pr >> 16) & 0xFF),
@@ -572,9 +667,9 @@ struct Blowfish {
             offset += 8
         }
         if offset < bytes.count {
-            out.append(contentsOf: bytes[offset...])
+            outBytes.append(contentsOf: bytes[offset...])
         }
-        return out
+        return Data(outBytes)
     }
 
     /// Deezer 密钥派生:md5(歌曲 id) 十六进制串折叠 XOR 固定串
