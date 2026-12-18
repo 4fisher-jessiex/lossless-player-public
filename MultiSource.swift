@@ -233,8 +233,13 @@ enum MultiSourceService {
         case .subsonic:
             // 服务器自带歌词(同步歌词优先),没有靠联网补全
             return await SubsonicService.lyrics(for: track)
-        case .local, .qobuz, .tidal, .deezer:
-            // Tidal/Deezer 不取歌词,靠联网补全(MetadataMatcher)
+        case .tidal:
+            guard let id = track.sourceId else { return nil }
+            return await TidalService.lyrics(trackId: id)
+        case .deezer:
+            guard let id = track.sourceId else { return nil }
+            return await DeezerService.lyrics(trackId: id)
+        case .local, .qobuz:
             return nil
         }
     }
@@ -2117,6 +2122,7 @@ struct SourceTrackRow: View {
             if isCurrent {
                 EqualizerBars(isPlaying: player.isPlaying)
             }
+            TrackActionsView(track: item.playerTrack)
             // 音质小标签
             Text(item.qualityLabel)
                 .font(.caption2.bold())
