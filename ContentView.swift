@@ -184,7 +184,7 @@ struct SongListView: View {
     @State private var qobuzSearchFailed = false
     @State private var searchedQuery = ""
     @State private var searchTask: Task<Void, Never>?
-    // 多音源搜索:每家独立状态,谁先回来谁先显示,挂了的静默隐藏
+    // 私人服务器搜索状态:挂了的静默隐藏该区
     @State private var sourceResults: [TrackSource: [SourceTrack]] = [:]
     @State private var sourceSearching: Set<TrackSource> = []
     @State private var sourceSearchedQuery: [TrackSource: String] = [:]
@@ -427,13 +427,10 @@ struct SongListView: View {
             DiscoverPlaylistRow(playlists: discover.editorPlaylists)
                 .discoverRowStyle()
         }
-        chartRows(title: "热歌榜", source: "网易云音乐", tracks: discover.neteaseHot)
-        chartRows(title: "新歌榜", source: "网易云音乐", tracks: discover.neteaseNew)
-        chartRows(title: "热歌榜", source: "QQ 音乐", tracks: discover.qqHot)
-        chartRows(title: "新歌榜", source: "QQ 音乐", tracks: discover.qqNew)
-        chartRows(title: "TOP500", source: "酷狗音乐", tracks: discover.kugouTop)
-        chartRows(title: "热门歌曲", source: "Apple Music · 点歌去其他音源匹配",
-                  tracks: discover.appleHot)
+        chartRows(title: "热歌榜", source: "QQ 音乐 · 点歌走私人服务器/Qobuz",
+                  tracks: discover.qqHot)
+        chartRows(title: "新歌榜", source: "QQ 音乐 · 点歌走私人服务器/Qobuz",
+                  tracks: discover.qqNew)
         if discover.hasLoaded && discover.allEmpty && !discover.isLoading {
             emptyDiscoverRow
         }
@@ -517,7 +514,7 @@ struct SongListView: View {
                     Text("登录 Qobuz 看官方推荐")
                         .font(.subheadline.bold())
                         .foregroundStyle(Color(.label))
-                    Text("点这里去 Qobuz 页填一次 token;网易云/QQ/酷狗/咪咕不用登录就能播,播不了会自动换其他音源找。")
+                    Text("点这里去 Qobuz 页填一次 token;点歌先找私人服务器、再找 Qobuz。")
                         .font(.caption)
                         .foregroundStyle(Color(.secondaryLabel))
                         .multilineTextAlignment(.leading)
@@ -628,7 +625,7 @@ struct SongListView: View {
         }
     }
 
-    // MARK: 搜索结果(本地 / 私人服务器 / Qobuz / 网易云 / QQ音乐 / 酷狗 / 咪咕,分区显示,Qobuz 在线音源里排第一)
+    // MARK: 搜索结果(本地 / 私人服务器 / Qobuz,分区显示,私人服务器优先)
 
     private static let sectionPreviewCount = 8
 
@@ -704,10 +701,6 @@ struct SongListView: View {
             }
         }
 
-        // 网易云 / QQ音乐 / 酷狗 / 咪咕(不用登录,无账号多为 128k/320k;排在 Qobuz 之后)
-        ForEach([TrackSource.netease, .qq, .kugou, .migu], id: \.self) { source in
-            sourceSection(source)
-        }
     }
 
     @ViewBuilder
@@ -715,9 +708,7 @@ struct SongListView: View {
         let results = sourceResults[source] ?? []
         let searching = sourceSearching.contains(source)
         let searched = sourceSearchedQuery[source] == trimmedQuery
-        let subtitle = source == .subsonic
-            ? "你的服务器 · 原始音质 · 点歌边听边播"
-            : "在线歌曲 · 点歌边听边播"
+        let subtitle = "你的服务器 · 原始音质 · 点歌边听边播"
         // 还没搜完先不占位;搜完没结果(或接口挂了)静默隐藏整区
         if searching && results.isEmpty {
             sectionHeaderRow(title: source.label,
@@ -805,7 +796,7 @@ struct SongListView: View {
         .listRowSeparator(.hidden)
     }
 
-    // MARK: 多音源并发搜索(输入防抖 0.7 秒,各区独立出结果)
+    // MARK: 在线搜索(输入防抖 0.7 秒,私人服务器与 Qobuz 独立出结果)
 
     private func scheduleSearches() {
         searchTask?.cancel()
@@ -836,9 +827,6 @@ struct SongListView: View {
         }
         if qobuz.isLoggedIn {
             Task { await runQobuzSearch(query) }
-        }
-        for source in [TrackSource.netease, .qq, .kugou, .migu] {
-            Task { await runSourceSearch(source, query: query) }
         }
     }
 
@@ -875,120 +863,15 @@ struct SongListView: View {
 
 // MARK: - 设置
 
-/// 登录结果提示条:成功/失败/过期都明确告诉用户,别静默
-enum LoginToastKind {
-    case success
-    case failure
-    case warning
-
-    var icon: String {
-        switch self {
-        case .success: return "checkmark.circle.fill"
-        case .failure: return "xmark.circle.fill"
-        case .warning: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .success: return Theme.accent
-        case .failure: return Color.red
-        case .warning: return Theme.accent
-        }
-    }
-}
-
-struct LoginToast: Identifiable, Equatable {
-    let id = UUID()
-    let message: String
-    let kind: LoginToastKind
-}
-
-/// 设置页顶部浮动提示条:毛玻璃 + 橙色主题,深浅色自适应
-struct LoginToastView: View {
-    let toast: LoginToast
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: toast.kind.icon)
-                .font(.title3)
-                .foregroundStyle(toast.kind.color)
-            Text(toast.message)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Color(.label))
-                .multilineTextAlignment(.leading)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(Theme.accent.opacity(0.45), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.15), radius: 12, y: 4)
-        .padding(.horizontal, 16)
-    }
-}
-
-/// 设置页:边听模式三选一 + 缓存管理 + 播放模式 + 补全入口
+/// 设置页:边听模式三选一 + 私人服务器 + 缓存管理 + 播放模式 + 补全入口
 struct SettingsView: View {
     @EnvironmentObject var library: LibraryManager
     @EnvironmentObject var player: PlayerEngine
     @EnvironmentObject var qobuz: QobuzDownloader
     @EnvironmentObject var multi: MultiSourceStore
     @EnvironmentObject var subsonic: SubsonicStore
-    @EnvironmentObject var qq: QQMusicStore
-    @EnvironmentObject var netease: NetEaseStore
-    @State private var showQQLogin = false
-    @State private var showQQLogoutConfirm = false
-    @State private var showNetEaseLogin = false
-    @State private var showNetEaseLogoutConfirm = false
     @State private var cacheSize: Int64 = 0
     @State private var showClearCacheConfirm = false
-    @State private var loginToast: LoginToast?
-    @State private var loginToastTask: Task<Void, Never>?
-    /// 登录弹窗关闭后才弹的提示:弹窗盖着设置页时弹 toast 会被盖住
-    /// 并白白计时(实机没看到的根源),先存着,onDismiss 再显示
-    @State private var pendingLoginToast: LoginToast?
-
-    /// 弹一条登录提示,5 秒后自动消失;新提示覆盖旧的并重新计时。
-    /// 只在设置页可见时调用(登录弹窗的结果先存 pending,关闭后弹)
-    private func showLoginToast(_ message: String, _ kind: LoginToastKind) {
-        loginToastTask?.cancel()
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-            loginToast = LoginToast(message: message, kind: kind)
-        }
-        loginToastTask = Task {
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.25)) {
-                loginToast = nil
-            }
-        }
-    }
-
-    /// 登录弹窗关闭后把存着的提示弹出来(成功页已在弹窗内停留 1.5 秒)
-    private func flushPendingLoginToast() {
-        guard let pending = pendingLoginToast else { return }
-        pendingLoginToast = nil
-        // 等弹窗关闭动画走完再滑入,免得和 sheet 动画打架被吞
-        Task {
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            showLoginToast(pending.message, pending.kind)
-        }
-    }
-
-    /// 已登录/已过期徽标,账号区一眼可见
-    private func loginBadge(expired: Bool) -> some View {
-        Text(expired ? "已过期" : "已登录")
-            .font(.caption2.bold())
-            .foregroundStyle(Color.white)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(expired ? Color.red : Theme.accent,
-                        in: Capsule())
-    }
 
     var body: some View {
         List {
@@ -999,7 +882,7 @@ struct SettingsView: View {
             } header: {
                 Text("边听模式")
             } footer: {
-                Text("点播在线歌曲(Qobuz/网易云/QQ音乐/酷狗/咪咕/私人服务器)时怎么存。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
+                Text("点播在线歌曲(私人服务器/Qobuz)时怎么存。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
             }
 
             Section {
@@ -1037,142 +920,6 @@ struct SettingsView: View {
                 Text("私人服务器")
             } footer: {
                 Text("连你自己笔记本改的服务器,听存那儿的歌,原始音质不转码。配置后首页搜索会多一个「私人服务器」分区。")
-            }
-
-            Section {
-                if qq.isLoggedIn {
-                    HStack(spacing: 12) {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text(qq.displayName)
-                                    .font(.body)
-                                    .foregroundStyle(Color(.label))
-                                loginBadge(expired: qq.needsRelogin)
-                            }
-                            Text(qq.needsRelogin
-                                 ? "登录可能已过期,请重新扫码"
-                                 : "已登录(\(qq.loginMethodText)) · VIP 歌可播,音质优先 FLAC")
-                                .font(.caption)
-                                .foregroundStyle(qq.needsRelogin
-                                                 ? Color.red
-                                                 : Color(.secondaryLabel))
-                        }
-                        Spacer()
-                        if qq.needsRelogin {
-                            Button("重新扫码") { showQQLogin = true }
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.accent)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                    Button(role: .destructive) {
-                        showQQLogoutConfirm = true
-                    } label: {
-                        Label("退出 QQ 音乐登录", systemImage: "rectangle.portrait.and.arrow.right")
-                    }
-                } else {
-                    Button {
-                        showQQLogin = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "qrcode")
-                                .font(.title3)
-                                .foregroundStyle(Theme.accent)
-                                .frame(width: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("微信/QQ 扫码登录 QQ 音乐")
-                                    .font(.body)
-                                    .foregroundStyle(Color(.label))
-                                Text("未登录 · 登录后 VIP 歌可播,音质优先 FLAC")
-                                    .font(.caption)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.bold())
-                                .foregroundStyle(Color(.secondaryLabel))
-                        }
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            } header: {
-                Text("QQ 音乐账号")
-            } footer: {
-                Text("用微信或手机 QQ 扫码登录你的会员账号(弹窗顶部可切换,默认微信),机型固定为 iPhone 16 Pro。登录态只存本机钥匙串,过期后重新扫码即可。")
-            }
-
-            Section {
-                if netease.isLoggedIn {
-                    HStack(spacing: 12) {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text(netease.displayName)
-                                    .font(.body)
-                                    .foregroundStyle(Color(.label))
-                                loginBadge(expired: netease.needsRelogin)
-                            }
-                            Text(netease.needsRelogin
-                                 ? "登录可能已过期,请重新扫码"
-                                 : "已登录 · VIP 歌可播,音质优先无损/Hi-Res")
-                                .font(.caption)
-                                .foregroundStyle(netease.needsRelogin
-                                                 ? Color.red
-                                                 : Color(.secondaryLabel))
-                        }
-                        Spacer()
-                        if netease.needsRelogin {
-                            Button("重新扫码") { showNetEaseLogin = true }
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.accent)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                    Button(role: .destructive) {
-                        showNetEaseLogoutConfirm = true
-                    } label: {
-                        Label("退出网易云登录", systemImage: "rectangle.portrait.and.arrow.right")
-                    }
-                } else {
-                    Button {
-                        showNetEaseLogin = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "qrcode")
-                                .font(.title3)
-                                .foregroundStyle(Theme.accent)
-                                .frame(width: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("扫码登录网易云音乐")
-                                    .font(.body)
-                                    .foregroundStyle(Color(.label))
-                                Text("未登录 · 登录后 VIP 歌可播,音质优先无损/Hi-Res")
-                                    .font(.caption)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.bold())
-                                .foregroundStyle(Color(.secondaryLabel))
-                        }
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            } header: {
-                Text("网易云账号")
-            } footer: {
-                Text("用网易云音乐 App 扫码登录你的会员账号,机型固定为 iPhone 16 Pro。登录态只存本机钥匙串,过期后重新扫码即可。")
             }
 
             Section {
@@ -1216,57 +963,8 @@ struct SettingsView: View {
         .background(Theme.background)
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
-        .overlay(alignment: .top) {
-            if let loginToast {
-                LoginToastView(toast: loginToast)
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(10)
-                    .allowsHitTesting(false)
-            }
-        }
         .onAppear {
             cacheSize = qobuz.cacheSizeBytes()
-            // 设置页打开就实际校验网易云登录态,失效立刻提示重扫
-            Task { await netease.validateLogin() }
-        }
-        .onChange(of: qq.needsRelogin) { _, needs in
-            if needs {
-                showLoginToast("QQ 音乐登录已过期,请重新扫码登录", .warning)
-            }
-        }
-        .onChange(of: netease.needsRelogin) { _, needs in
-            if needs {
-                showLoginToast("网易云登录已过期,请重新扫码登录", .warning)
-            }
-        }
-        .sheet(isPresented: $showQQLogin,
-               onDismiss: { flushPendingLoginToast() }) {
-            QQLoginView { message, kind in
-                pendingLoginToast = LoginToast(message: message, kind: kind)
-            }
-            .environmentObject(qq)
-        }
-        .sheet(isPresented: $showNetEaseLogin,
-               onDismiss: { flushPendingLoginToast() }) {
-            NetEaseLoginView { message, kind in
-                pendingLoginToast = LoginToast(message: message, kind: kind)
-            }
-            .environmentObject(netease)
-        }
-        .confirmationDialog("退出网易云登录?", isPresented: $showNetEaseLogoutConfirm,
-                            titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) { netease.logout() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("退出后网易云 VIP 歌将播不了,可随时重新扫码登录。")
-        }
-        .confirmationDialog("退出 QQ 音乐登录?", isPresented: $showQQLogoutConfirm,
-                            titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) { qq.logout() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("退出后 QQ 音乐 VIP 歌将播不了,可随时重新扫码登录。")
         }
         .confirmationDialog("清除全部缓存?", isPresented: $showClearCacheConfirm,
                             titleVisibility: .visible) {
