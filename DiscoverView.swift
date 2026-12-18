@@ -1,47 +1,63 @@
 import SwiftUI
 
-/// 发现板块数据:只保留 Qobuz 官方推荐(新专辑/热门/编辑歌单)
-/// + QQ 音乐榜单(热歌/新歌)。QQ 只是榜单列表,不是音源:
-/// 点歌先去私人服务器、再去 Qobuz 搜同名同歌手匹配播放,
-/// 都试完才报错提示。
+/// 发现板块:只留四个音源的官网歌单和推荐——
+/// 私人服务器(最新入库/随机专辑)、Qobuz(新专辑/热门/
+/// 编辑精选)、Tidal(官方推荐歌单,没登录不显示)、
+/// Deezer(官方热门单曲榜+热门歌单,公开接口没填 ARL
+/// 也显示)。点歌走各自音源播放,不再有 QQ 榜单。
 ///
-/// 性能:以前整个发现区是一个 List 行里塞一个大 VStack,List 没法
-/// 回收、进首页要一次性全建出来,滚动明显掉帧。现在数据放
-/// DiscoverModel,首页把每个板块标题、每首榜单歌都拆成独立
-/// List 行,逐行懒加载回收;横向卡片用 LazyHStack。
-/// 板块接口挂了静默隐藏。
+/// 性能:数据放 DiscoverModel,首页把每个板块标题、每首
+/// 榜单歌都拆成独立 List 行,逐行懒加载回收;横向卡片
+/// 用 LazyHStack。板块接口挂了静默隐藏。
 @MainActor
 final class DiscoverModel: ObservableObject {
+    @Published var privateNewest: [SubsonicService.Album] = []
+    @Published var privateRandom: [SubsonicService.Album] = []
     @Published var newAlbums: [QSearchAlbumItem] = []
     @Published var hotAlbums: [QSearchAlbumItem] = []
     @Published var editorPlaylists: [QSearchPlaylistItem] = []
-    @Published var qqHot: [ChartTrack] = []
-    @Published var qqNew: [ChartTrack] = []
+    @Published var tidalPlaylists: [TidalService.Playlist] = []
+    @Published var deezerChart: [SourceTrack] = []
+    @Published var deezerPlaylists: [DeezerService.Playlist] = []
     @Published var isLoading = false
     @Published var hasLoaded = false
 
     var allEmpty: Bool {
-        newAlbums.isEmpty && hotAlbums.isEmpty && editorPlaylists.isEmpty
-            && qqHot.isEmpty && qqNew.isEmpty
+        privateNewest.isEmpty && privateRandom.isEmpty
+            && newAlbums.isEmpty && hotAlbums.isEmpty
+            && editorPlaylists.isEmpty && tidalPlaylists.isEmpty
+            && deezerChart.isEmpty && deezerPlaylists.isEmpty
     }
 
     /// 各板块并发加载,挂了的静默为空;哪个先回来哪个先上屏
-    /// (逐个赋值,不等最慢的那个,首页更快有内容)
+    /// (逐个赋值,不等最慢的那个,首页更快有内容)。
+    /// 私人服务器没配置/Tidal 没登录时对应接口直接空。
     func load(qobuz: QobuzDownloader) async {
         guard !isLoading else { return }
         isLoading = true
+        async let privateNewestTask = Self.privateAlbums(type: "newest")
+        async let privateRandomTask = Self.privateAlbums(type: "random")
         async let newAlbumsTask = qobuz.featuredAlbums(type: "new-releases")
         async let hotAlbumsTask = qobuz.featuredAlbums(type: "most-streamed")
         async let playlistsTask = qobuz.featuredPlaylists(type: "editor-picks")
-        async let qqHotTask = ChartService.qq(topId: "26")
-        async let qqNewTask = ChartService.qq(topId: "27")
-        qqHot = await qqHotTask
+        async let tidalTask = TidalService.featuredPlaylists()
+        async let deezerChartTask = DeezerService.chartTracks()
+        async let deezerPlaylistsTask = DeezerService.chartPlaylists()
+        deezerChart = await deezerChartTask
+        privateNewest = await privateNewestTask
         newAlbums = await newAlbumsTask
+        tidalPlaylists = await tidalTask
         hotAlbums = await hotAlbumsTask
         editorPlaylists = await playlistsTask
-        qqNew = await qqNewTask
+        privateRandom = await privateRandomTask
+        deezerPlaylists = await deezerPlaylistsTask
         isLoading = false
         hasLoaded = true
+    }
+
+    private static func privateAlbums(type: String)
+        async -> [SubsonicService.Album] {
+        (try? await SubsonicService.albums(type: type, size: 20)) ?? []
     }
 }
 
@@ -101,7 +117,7 @@ struct DiscoverAlbumRow: View {
     }
 }
 
-/// 歌单横向卡片行
+/// Qobuz 歌单横向卡片行
 struct DiscoverPlaylistRow: View {
     let playlists: [QSearchPlaylistItem]
 
@@ -127,11 +143,152 @@ struct DiscoverPlaylistRow: View {
     }
 }
 
-/// 榜单单曲行(独立 List 行,逐行回收)
+/// 私人服务器专辑横向卡片行(最新入库/随机)
+struct DiscoverPrivateAlbumRow: View {
+    let albums: [SubsonicService.Album]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 14) {
+                ForEach(albums) { album in
+                    NavigationLink {
+                        SubsonicAlbumView(album: album)
+                    } label: {
+                        DiscoverCard(coverURL: album.coverURL,
+                                     title: album.name,
+                                     subtitle: album.artist)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+/// Tidal/Deezer 官方歌单横向卡片行,点进歌单详情
+struct DiscoverSourcePlaylistRow: View {
+    struct Item: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let coverURL: URL?
+        let loadTracks: () async -> [SourceTrack]
+    }
+    let items: [Item]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 14) {
+                ForEach(items) { item in
+                    NavigationLink {
+                        SourcePlaylistDetailView(item: item)
+                    } label: {
+                        DiscoverCard(coverURL: item.coverURL,
+                                     title: item.title,
+                                     subtitle: item.subtitle)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+/// Tidal/Deezer 官方歌单详情:曲目列表,点歌走该音源播放
+struct SourcePlaylistDetailView: View {
+    @EnvironmentObject var player: PlayerEngine
+    let item: DiscoverSourcePlaylistRow.Item
+    @State private var tracks: [SourceTrack] = []
+    @State private var isLoading = false
+
+    var body: some View {
+        List {
+            Section {
+                HStack(spacing: 14) {
+                    RemoteCoverView(url: item.coverURL, size: 84)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title)
+                            .font(.headline)
+                            .foregroundStyle(Color(.label))
+                            .lineLimit(2)
+                        Text(item.subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(Color(.secondaryLabel))
+                            .lineLimit(1)
+                        Text("\(tracks.count) 首")
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+                Button {
+                    play(from: 0)
+                } label: {
+                    Label("播放全部", systemImage: "play.circle.fill")
+                        .font(.body.bold())
+                        .foregroundStyle(Theme.accent)
+                }
+                .disabled(tracks.isEmpty)
+            }
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+
+            if isLoading && tracks.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在读取曲目…")
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            } else if tracks.isEmpty {
+                Text("曲目没加载出来,下拉或返回重试。")
+                    .font(.subheadline)
+                    .foregroundStyle(Color(.secondaryLabel))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            } else {
+                ForEach(Array(tracks.enumerated()),
+                        id: \.element.id) { index, track in
+                    SourceTrackRow(item: track) {
+                        play(from: index)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparatorTint(Theme.separator)
+                }
+            }
+            MiniPlayerSpacer()
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+        }
+        .listStyle(.plain)
+        .background(Theme.background)
+        .navigationTitle(item.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            isLoading = true
+            tracks = await item.loadTracks()
+            isLoading = false
+        }
+    }
+
+    private func play(from index: Int) {
+        guard tracks.indices.contains(index) else { return }
+        let queue = tracks.map { $0.playerTrack }
+        player.play(track: tracks[index].playerTrack, in: queue)
+    }
+}
+
+/// 官方榜单单曲行(独立 List 行,逐行回收),点歌走该音源
 struct ChartTrackRow: View {
     let rank: Int
-    let item: ChartTrack
-    let isLast: Bool
+    let item: SourceTrack
     let onTap: () -> Void
 
     var body: some View {
@@ -143,11 +300,11 @@ struct ChartTrackRow: View {
                     .frame(width: 24, alignment: .center)
                 RemoteCoverView(url: item.coverURL, size: 48)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title)
+                    Text(item.displayTitle)
                         .font(.subheadline)
                         .foregroundStyle(Color(.label))
                         .lineLimit(1)
-                    Text(item.artist)
+                    Text(item.displayArtist)
                         .font(.caption)
                         .foregroundStyle(Color(.secondaryLabel))
                         .lineLimit(1)
@@ -164,28 +321,13 @@ struct ChartTrackRow: View {
     }
 }
 
-/// 榜单整单进队列:每首先组装成待匹配曲目,播到时先去私人
-/// 服务器搜同名同歌手匹配自己的歌,没有再去 Qobuz 匹配无损版;
-/// 都试完才报错提示跳下一首。
+/// 榜单整单进队列,点哪首从哪首播(走各自音源)
 @MainActor
-func playChartTracks(_ tracks: [ChartTrack], from index: Int,
-                     player: PlayerEngine) {
-    let queue = tracks.map { item in
-        Track(url: URL(string: "qobuz://pending/\(UUID().uuidString)")!,
-              title: item.title,
-              artist: item.artist,
-              album: item.album.isEmpty ? "未知专辑" : item.album,
-              duration: item.duration,
-              coverData: nil,
-              embeddedLyrics: nil,
-              qualityText: "私人服务器 / Qobuz",
-              qobuzId: nil,
-              coverURL: item.coverURL,
-              source: .qobuz,
-              sourceId: nil)
-    }
-    guard queue.indices.contains(index) else { return }
-    player.play(track: queue[index], in: queue)
+func playSourceTracks(_ tracks: [SourceTrack], from index: Int,
+                      player: PlayerEngine) {
+    guard tracks.indices.contains(index) else { return }
+    let queue = tracks.map { $0.playerTrack }
+    player.play(track: tracks[index].playerTrack, in: queue)
 }
 
 /// 发现页横向卡片:封面 + 歌名/歌手两行截断。
@@ -232,49 +374,6 @@ struct RemoteCoverView: View {
                     .clipShape(RoundedRectangle(
                         cornerRadius: min(12, size * 0.14)))
             }
-        }
-    }
-}
-
-// MARK: - 榜单数据
-
-struct ChartTrack: Identifiable {
-    let id = UUID()
-    let title: String
-    let artist: String
-    let album: String
-    let coverURL: URL?
-    let duration: TimeInterval
-}
-
-/// QQ 音乐公开榜单接口(非官方,失败返回空数组静默隐藏)。
-/// 只是榜单列表,不作音源;请求机型写死 iPhone 16 Pro,
-/// 不带任何登录 cookie。
-enum ChartService {
-    /// QQ 音乐榜单:26 热歌榜 / 27 新歌榜
-    static func qq(topId: String) async -> [ChartTrack] {
-        let url = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg"
-            + "?topid=\(topId)&format=json&inCharset=utf-8&outCharset=utf-8"
-            + "&notice=0&platform=h5&needNewCode=1&tpl=3&page=detail&type=top"
-        guard let request = MultiSourceService.qqRequest(url),
-              let dict = await MultiSourceService.fetchJSON(request),
-              let songlist = dict["songlist"] as? [[String: Any]] else { return [] }
-        return songlist.compactMap { entry in
-            guard let data = entry["data"] as? [String: Any],
-                  let title = data["songname"] as? String, !title.isEmpty else { return nil }
-            let singers = data["singer"] as? [[String: Any]] ?? []
-            let artist = singers.compactMap { $0["name"] as? String }
-                .joined(separator: " / ")
-            var cover: URL?
-            if let albummid = data["albummid"] as? String, !albummid.isEmpty {
-                cover = URL(string:
-                    "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(albummid).jpg")
-            }
-            return ChartTrack(title: title,
-                              artist: artist.isEmpty ? "未知歌手" : artist,
-                              album: data["albumname"] as? String ?? "",
-                              coverURL: cover,
-                              duration: data["interval"] as? Double ?? 0)
         }
     }
 }
