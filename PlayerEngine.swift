@@ -42,7 +42,7 @@ final class ProgressiveResourceLoader: NSObject,
     }
 
     var assetURL: URL {
-        URL(string: "\(Self.scheme)://track/audio.m4a")!
+        URL(string: "\(Self.scheme)://track/audio.\(feed.ext)")!
     }
 
     func resourceLoader(
@@ -50,7 +50,7 @@ final class ProgressiveResourceLoader: NSObject,
         shouldWaitForLoadingOfRequestedResource
             loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
         if let info = loadingRequest.contentInformationRequest {
-            info.contentType = "com.apple.m4a-audio"
+            info.contentType = feed.contentType
             info.isByteRangeAccessSupported = true
             info.contentLength = feed.isFinished
                 ? feed.writtenBytes
@@ -199,6 +199,8 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var streamItem: AVPlayerItem?
     /// 边缓存边播的资源加载器(强引用,asset 只弱引用 delegate)
     private var progressiveLoader: ProgressiveResourceLoader?
+    /// 已拼到 5% 但流播抢先在试的 feed:流失败时立刻接上边播
+    private var pendingProgressiveFeed: ProgressiveFeed?
     /// 当前是否在边拼边播(DASH/HLS 拼到 5% 起播)
     private var isProgressive = false
     private var streamStatusObservation: NSKeyValueObservation?
@@ -627,13 +629,14 @@ final class PlayerEngine: NSObject, ObservableObject {
     // 都试完才报错提示跳下一首。榜单待匹配曲目先按优先级
     // 匹配私人服务器/Qobuz,没匹配上再走兜底链的
     // Tidal/Deezer。界面同步显示「XX播不了,正在换 YY…」
-    // (fallbackStatus)。Deezer 无直链,下完解密播本地。
+    // (fallbackStatus)。Deezer 无直链,边下边解密缓存 5% 起播。
 
     private func startCloudTrack(_ track: Track, generation gen: Int) {
         attemptCounter += 1
         let attempt = attemptCounter
         cacheFailed = false
         waitingForCache = false
+        pendingProgressiveFeed = nil
         triedSources.insert(track.effectiveSource)
         AppLog.log("播放", "云端播放「\(track.title)」音源=\(track.effectiveSource.label) 边听模式=\(streamMode.rawValue) 已试=\(triedSources.map(\.label).sorted().joined(separator: "/"))")
         if track.effectiveSource.isMultiSource {
@@ -745,7 +748,17 @@ final class PlayerEngine: NSObject, ObservableObject {
             // 1) 按边听模式存歌:下载进库 / 缓存到 Cache,下完若还在流播
             //    这首,在当前位置切本地文件续播。纯流媒体模式不存,只流播。
             if streamMode != .streamOnly {
-                qobuz.cacheTrack(self.qTrack(from: track), priority: true) { [weak self] localURL in
+                qobuz.cacheTrack(self.qTrack(from: track), priority: true,
+                                 onProgressive: { [weak self] feed in
+                    Task { @MainActor in
+                        guard let self, self.generation == gen,
+                              self.attemptCounter == attempt,
+                              !self.cacheFailed else { return }
+                        AppLog.log("播放", "Qobuz 缓存到 5%,边缓存边播")
+                        self.offerProgressive(feed: feed, generation: gen,
+                                              attempt: attempt)
+                    }
+                }) { [weak self] localURL in
                     Task { @MainActor in
                         guard let self, self.generation == gen,
                               self.attemptCounter == attempt else { return }
@@ -773,6 +786,10 @@ final class PlayerEngine: NSObject, ObservableObject {
                 let (streamURL, formatId) = try await qobuz.streamURL(trackId: qid)
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
+                if self.isProgressive {
+                    AppLog.log("播放", "Qobuz 已在边缓存边播,不另起流播")
+                    return
+                }
                 AppLog.log("播放", "Qobuz 流地址拿到 format_id=\(formatId),开始流播")
                 track.qualityText = formatId == "5" ? "MP3 320kbps" : "FLAC"
                 self.currentTrack = track
@@ -831,10 +848,10 @@ final class PlayerEngine: NSObject, ObservableObject {
                 Task { @MainActor in
                     guard let self, self.generation == gen,
                           self.attemptCounter == attempt,
-                          self.streamPlayer == nil, !self.cacheFailed
+                          !self.cacheFailed
                     else { return }
-                    AppLog.log("播放", "\(track.effectiveSource.label) 拼到 5%,边缓存边播")
-                    self.beginProgressive(feed: feed, generation: gen,
+                    AppLog.log("播放", "\(track.effectiveSource.label) 缓存到 5%,边缓存边播")
+                    self.offerProgressive(feed: feed, generation: gen,
                                           attempt: attempt)
                 }
             }) { [weak self] localURL in
@@ -891,10 +908,9 @@ final class PlayerEngine: NSObject, ObservableObject {
                             Task { @MainActor in
                                 guard let self, self.generation == gen,
                                       self.attemptCounter == attempt,
-                                      self.streamPlayer == nil,
                                       !self.cacheFailed else { return }
                                 AppLog.log("播放", "DASH 纯流拼到 5%,边缓存边播")
-                                self.beginProgressive(
+                                self.offerProgressive(
                                     feed: feed, generation: gen,
                                     attempt: attempt)
                             }
@@ -948,6 +964,11 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// 否则等缓存结果(下完切本地,失败在缓存回调里换源)
     private func streamAddressFailed(_ track: Track, generation gen: Int,
                                      attempt: Int) {
+        if let feed = pendingProgressiveFeed, !cacheFailed {
+            AppLog.log("播放", "没流地址,接上已缓存 5% 的边播")
+            beginProgressive(feed: feed, generation: gen, attempt: attempt)
+            return
+        }
         // Deezer 本来就没流地址,等临时下载解密;纯流模式也等
         if (streamMode == .streamOnly
             && track.effectiveSource != .deezer) || cacheFailed {
@@ -1078,9 +1099,22 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// 边缓存边播:DASH/HLS 拼到约 5% 就从增长中的拼接文件
     /// 起播,后台继续拼;播到未缓存处 loader 挂起请求等待。
     /// 拼完缓存回调切本地续播(均衡器恢复),和直链流播同路。
+    /// 收到 5% feed:没在流播就立刻边播;流播抢先在试就先
+    /// 存着,流失败/没出声降级时接上,不用等整首缓存完
+    private func offerProgressive(feed: ProgressiveFeed,
+                                  generation gen: Int, attempt: Int) {
+        pendingProgressiveFeed = feed
+        if streamPlayer == nil || waitingForCache {
+            beginProgressive(feed: feed, generation: gen, attempt: attempt)
+        } else {
+            AppLog.log("播放", "已缓存到 5%,流播在试,先存 feed 备用")
+        }
+    }
+
     private func beginProgressive(feed: ProgressiveFeed,
                                   generation gen: Int, attempt: Int) {
         guard streamPlayer == nil else { return }
+        pendingProgressiveFeed = nil
         AppLog.log("AVPlayer", "边缓存边播起播 已拼 \(feed.writtenBytes)B/估算 \(feed.estimatedBytes)B")
         let loader = ProgressiveResourceLoader(feed: feed)
         progressiveLoader = loader
@@ -1133,8 +1167,14 @@ final class PlayerEngine: NSObject, ObservableObject {
                             self.handleSourceFailure(track, generation: gen,
                                                      attempt: attempt)
                         }
+                    } else if let feed = self.pendingProgressiveFeed,
+                              !self.cacheFailed {
+                        // 流播起不来但缓存已到 5%:立刻边缓存边播
+                        AppLog.log("播放", "流播失败,接上已缓存 5% 的边播")
+                        self.beginProgressive(feed: feed, generation: gen,
+                                              attempt: attempt)
                     } else {
-                        // 流播起不来:降级等缓存下完播本地
+                        // 流播起不来:降级等缓存到 5%/下完播本地
                         self.waitingForCache = true
                         self.isBuffering = true
                     }
@@ -1300,8 +1340,15 @@ final class PlayerEngine: NSObject, ObservableObject {
                 // 15 秒还没出声(多半是流格式/网络问题):降级等缓存;
                 // 纯流媒体或缓存已失败没得等,走兜底链换下一家
                 let timedOutTrack = currentTrack
+                let pendingFeed = pendingProgressiveFeed
+                let wasProgressive = isProgressive
                 teardownStream()
-                if (streamMode == .streamOnly && !isProgressive) || cacheFailed {
+                if let pendingFeed, !cacheFailed, !wasProgressive {
+                    AppLog.log("播放", "流播超时,接上已缓存 5% 的边播")
+                    beginProgressive(feed: pendingFeed,
+                                     generation: generation,
+                                     attempt: attemptCounter)
+                } else if (streamMode == .streamOnly && !wasProgressive) || cacheFailed {
                     if let timedOutTrack {
                         handleSourceFailure(timedOutTrack,
                                             generation: generation,
