@@ -1050,7 +1050,10 @@ final class QobuzDownloader: ObservableObject {
     private var token: String?
     private var pendingJobs: [UUID: QDownloadJob] = [:]
     private var activeSession: URLSession?
-    private var currentTask: URLSessionDownloadTask?
+    private var currentTask: URLSessionDataTask?
+    /// 边下边播喂数通道:trackId -> feed / 等 5% 起播的回调
+    private var feeds: [String: ProgressiveFeed] = [:]
+    private var progressiveHandlers: [String: [(ProgressiveFeed) -> Void]] = [:]
     // trackId -> 相对 Documents 的文件路径(如 Music/歌手 - 专辑/01 - 歌手 - 歌名.flac)
     private var downloadedFiles: [String: String] = [:]
     // 歌词 401 提示每轮下载只提示一次
@@ -1120,6 +1123,32 @@ final class QobuzDownloader: ObservableObject {
                 errorMessage = "token 过期了,重新在浏览器里登录 play.qobuz.com 取新的 token 再填。"
             }
             // 其他错误多半是网络问题,保持已登录状态,真操作时再报错
+        }
+    }
+
+    /// 账号自检:token 还有效吗。401 判过期并踢下线,
+    /// 网络问题不误判(待确认,保持已登录)。
+    func checkLoginStatus() async -> AccountStatus {
+        guard isLoggedIn, let savedToken = token, !userId.isEmpty else {
+            return .notConfigured
+        }
+        guard Secrets.hasQobuzCredentials else {
+            return .unknown("安装包没注入 Qobuz app 凭证")
+        }
+        do {
+            let newToken = try await QobuzAPI.login(
+                userId: userId, token: savedToken, appId: appId)
+            token = newToken
+            QKeychain.save(newToken, for: "token")
+            return .ok("token 有效")
+        } catch {
+            if case QobuzError.httpError(let code, _) = error, code == 401 {
+                isLoggedIn = false
+                token = nil
+                errorMessage = "token 过期了,重新在浏览器里登录 play.qobuz.com 取新的 token 再填。"
+                return .expired("token 已过期,请去 Qobuz 页重新填 token")
+            }
+            return .unknown("网络问题没测出来:\(error.localizedDescription)")
         }
     }
 
@@ -1426,6 +1455,7 @@ final class QobuzDownloader: ObservableObject {
     /// 纯流媒体模式直接返回不存(也不回调,播放引擎只走流播)。
     /// 已有本地文件(下载或缓存)直接回调;已在队列就挂上回调不重复下。
     func cacheTrack(_ track: QTrack, priority: Bool,
+                    onProgressive: ((ProgressiveFeed) -> Void)? = nil,
                     completion: @escaping (URL?) -> Void) {
         if let local = localFileURL(forTrackId: track.id) {
             AppLog.log("Qobuz", "缓存「\(track.title ?? track.id)」本地已有 \(local.lastPathComponent)")
@@ -1435,6 +1465,13 @@ final class QobuzDownloader: ObservableObject {
         guard streamMode != .streamOnly else {
             AppLog.log("Qobuz", "纯流模式不缓存「\(track.title ?? track.id)」")
             return
+        }
+        if let onProgressive {
+            if let feed = feeds[track.id], feed.isReady {
+                onProgressive(feed)
+            } else {
+                progressiveHandlers[track.id, default: []].append(onProgressive)
+            }
         }
         cacheHandlers[track.id, default: []].append(completion)
         if priority,
@@ -1466,6 +1503,25 @@ final class QobuzDownloader: ObservableObject {
     private func fireCacheHandlers(trackId: String, url: URL?) {
         let handlers = cacheHandlers.removeValue(forKey: trackId) ?? []
         for handler in handlers { handler(url) }
+    }
+
+    /// 边下边播建喂数通道;写到约 5% 触发等着的回调
+    private func makeFeed(trackId: String, partURL: URL,
+                          estimatedBytes: Int64,
+                          ext: String) -> ProgressiveFeed {
+        let feed = ProgressiveFeed(partURL: partURL,
+                                   estimatedBytes: estimatedBytes, ext: ext)
+        feeds[trackId] = feed
+        feed.observe { [weak self, weak feed] in
+            guard let feed, feed.isReady else { return }
+            Task { @MainActor in
+                guard let self,
+                      let list = self.progressiveHandlers.removeValue(
+                        forKey: trackId) else { return }
+                for handler in list { handler(feed) }
+            }
+        }
+        return feed
     }
 
     /// 拿流播地址:和下载同一套 getFileUrl,音质 27->7->6->5 降档
@@ -1682,6 +1738,8 @@ final class QobuzDownloader: ObservableObject {
                     // 通知 UI 刷新音乐库(下完一首就能在歌曲列表里看到)
                     downloadFinishedCount += 1
                 }
+                feeds.removeValue(forKey: job.track.id)
+                progressiveHandlers.removeValue(forKey: job.track.id)
                 fireCacheHandlers(trackId: job.track.id, url: dest)
                 if let i = queue.firstIndex(where: { $0.id == itemId }) {
                     queue[i].state = .done
@@ -1693,6 +1751,8 @@ final class QobuzDownloader: ObservableObject {
                     queue[i].state = .failed
                     queue[i].detail = "失败"
                 }
+                feeds.removeValue(forKey: job.track.id)?.fail()
+                progressiveHandlers.removeValue(forKey: job.track.id)
                 fireCacheHandlers(trackId: job.track.id, url: nil)
                 errorMessage = friendlyError(
                     error, action: "下载失败:\(qHans(job.track.title ?? job.track.id))")
@@ -1773,37 +1833,47 @@ final class QobuzDownloader: ObservableObject {
         }
         updateProgress(itemId: itemId, fraction: 0, detail: "准备中...")
 
-        // 下载,带断点续传和重试,最多 3 次。
-        // 失败时先看有没有断点数据,有就从断点续下;没有就重新拿一个新地址从头下。
-        var resumeData: Data? = nil
+        // 边下边写 .part,写到约 5% 通知播放引擎起播;
+        // 重试带 Range 从 .part 已下字节续下,地址过期就换新地址。
+        let part = dest.appendingPathExtension("part")
+        let estimated: Int64 = (track.duration ?? 0) > 0
+            ? Int64(track.duration!) * (fid == "5" ? 40_000 : 250_000) : 0
+        let feed = makeFeed(trackId: track.id, partURL: part,
+                            estimatedBytes: estimated, ext: ext)
+        AppLog.log("Qobuz", "边下边播阈值 \(feed.readyThreshold)B(估算 \(estimated)B)")
         var currentURL = fileURL
         var lastError: Error? = nil
         for attempt in 1...3 {
+            let resumeOffset = (try? FileManager.default.attributesOfItem(
+                atPath: part.path)[.size] as? NSNumber)?.int64Value ?? 0
             do {
-                AppLog.log("Qobuz", "下载尝试 \(attempt)/3 \(dest.lastPathComponent) 断点续传=\(resumeData != nil ? "是" : "否") \(AppLog.url(currentURL))")
-                try await downloadFile(from: currentURL, resumeData: resumeData,
-                                       to: dest, itemId: itemId)
-                AppLog.log("Qobuz", "下载完成 \(dest.lastPathComponent)")
+                AppLog.log("Qobuz", "下载尝试 \(attempt)/3 \(dest.lastPathComponent) 断点续下=\(resumeOffset > 0 ? "是(\(resumeOffset)B)" : "否") \(AppLog.url(currentURL))")
+                let total = try await downloadFile(
+                    from: currentURL, part: part, feed: feed,
+                    resumeOffset: resumeOffset, itemId: itemId)
+                AppLog.log("Qobuz", "下载完成 \(dest.lastPathComponent)(\(total)B)")
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: part, to: dest)
+                feed.finish(destURL: dest, totalBytes: total)
                 await attachLyrics(trackId: track.id, audioURL: dest, formatId: fid, token: token)
                 return dest
             } catch {
                 AppLog.warn("Qobuz", "下载尝试 \(attempt)/3 失败:\(error.localizedDescription)")
                 lastError = error
-                resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-                if resumeData == nil {
-                    if let fresh = try? await QobuzAPI.fileURL(
-                        trackId: track.id, formatId: fid,
-                        appId: appId, secret: appSecret, token: token),
-                       !fresh.isEmpty, let freshURL = URL(string: fresh) {
-                        currentURL = freshURL
-                    }
+                if let fresh = try? await QobuzAPI.fileURL(
+                    trackId: track.id, formatId: fid,
+                    appId: appId, secret: appSecret, token: token),
+                   !fresh.isEmpty, let freshURL = URL(string: fresh) {
+                    currentURL = freshURL
                 }
                 if attempt < 3 {
-                    let detail = resumeData != nil ? "断了,从断点续下..." : "断了,重新下载..."
-                    updateProgress(itemId: itemId, fraction: progressFraction, detail: detail)
+                    updateProgress(itemId: itemId, fraction: progressFraction,
+                                   detail: "断了,从断点续下...")
                 }
             }
         }
+        feed.fail()
+        try? FileManager.default.removeItem(at: part)
         throw lastError ?? QobuzError.badResponse
     }
 
@@ -1855,27 +1925,50 @@ final class QobuzDownloader: ObservableObject {
         }
     }
 
-    // 单次下载。注意:下载完成后的临时文件必须在 didFinishDownloadingTo 回调里
-    // 立刻搬走,回调一返回系统就会把它删掉。continuation 只 resume 一次,
-    // 靠 QDownloadDelegate 的 didResume 守卫。
-    private func downloadFile(from url: URL, resumeData: Data?, to dest: URL, itemId: UUID) async throws {
-        AppLog.log("Qobuz", "GET \(AppLog.url(url)) -> \(dest.lastPathComponent)")
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let delegate = QDownloadDelegate()
-            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-            activeSession = session
-            var lastMilestone = 0 // 进度里程碑 25/50/75/90,只记一次
-            delegate.onProgress = { [weak self] written, expected, speed in
+    /// 单次边下边写 .part:数据一到就写盘更新 feed,
+    /// 约 5% 起播;resumeOffset>0 带 Range 续下。
+    private func downloadFile(from url: URL, part: URL,
+                              feed: ProgressiveFeed,
+                              resumeOffset: Int64,
+                              itemId: UUID) async throws -> Int64 {
+        AppLog.log("Qobuz", "GET \(AppLog.url(url)) -> \(part.lastPathComponent)")
+        var lastMilestone = 0
+        let milestoneLock = NSLock()
+        var lastBytes: Int64 = resumeOffset
+        var lastTime = Date()
+        var lastSpeed: Double = 0
+        let speedLock = NSLock()
+        let downloader = StreamingFileDownloader(
+            partURL: part, feed: feed,
+            onProgress: { [weak self] written, expected in
                 if expected > 0 {
                     let pct = Int(Double(written) / Double(expected) * 100)
-                    for mark in [25, 50, 75, 90] where pct >= mark && mark > lastMilestone {
-                        lastMilestone = mark
-                        AppLog.log("Qobuz", "\(dest.lastPathComponent) 进度 \(mark)%(\(written)/\(expected)B)")
+                    var milestone = 0
+                    milestoneLock.withLock {
+                        for mark in [25, 50, 75, 90]
+                        where pct >= mark && mark > lastMilestone {
+                            milestone = mark
+                        }
+                        if milestone > 0 { lastMilestone = milestone }
+                    }
+                    if milestone > 0 {
+                        AppLog.log("Qobuz", "\(part.lastPathComponent) 进度 \(milestone)%(\(written)/\(expected)B)")
                     }
                 }
+                let speed: Double = speedLock.withLock {
+                    let now = Date()
+                    let elapsed = now.timeIntervalSince(lastTime)
+                    if elapsed >= 0.25 {
+                        lastSpeed = Double(written - lastBytes) / elapsed
+                        lastBytes = written
+                        lastTime = now
+                    }
+                    return lastSpeed
+                }
                 Task { @MainActor in
-                    guard let self = self else { return }
-                    let frac = expected > 0 ? Double(written) / Double(expected) : 0
+                    guard let self else { return }
+                    let frac = expected > 0
+                        ? min(0.99, Double(written) / Double(expected)) : 0
                     var detail = "已下 \(Self.formatBytes(written))"
                     if expected > 0 {
                         detail += " / \(Self.formatBytes(expected)) · \(Int(frac * 100))%"
@@ -1883,44 +1976,11 @@ final class QobuzDownloader: ObservableObject {
                     if speed > 0 {
                         detail += " · \(Self.formatSpeed(speed))"
                     }
-                    self.updateProgress(itemId: itemId, fraction: frac, detail: detail)
+                    self.updateProgress(itemId: itemId, fraction: frac,
+                                        detail: detail)
                 }
-            }
-            delegate.onFinish = { [weak self] location in
-                let size = (try? FileManager.default.attributesOfItem(
-                    atPath: location.path)[.size] as? NSNumber)?.int64Value ?? 0
-                AppLog.log("Qobuz", "下完 \(dest.lastPathComponent)(\(size)B)")
-                do {
-                    try FileManager.default.moveItem(at: location, to: dest)
-                    Task { @MainActor in
-                        self?.activeSession = nil
-                        self?.currentTask = nil
-                    }
-                    cont.resume()
-                } catch {
-                    Task { @MainActor in
-                        self?.activeSession = nil
-                        self?.currentTask = nil
-                    }
-                    cont.resume(throwing: error)
-                }
-            }
-            delegate.onError = { [weak self] error in
-                AppLog.error("Qobuz", "下载出错 \(dest.lastPathComponent):\(error.localizedDescription)")
-                Task { @MainActor in
-                    self?.activeSession = nil
-                    self?.currentTask = nil
-                }
-                cont.resume(throwing: error)
-            }
-            let task: URLSessionDownloadTask
-            if let resumeData = resumeData {
-                task = session.downloadTask(withResumeData: resumeData)
-            } else {
-                task = session.downloadTask(with: url)
-            }
-            currentTask = task
-            task.resume()
-        }
+            })
+        return try await downloader.download(from: url,
+                                             resumeOffset: resumeOffset)
     }
 }
