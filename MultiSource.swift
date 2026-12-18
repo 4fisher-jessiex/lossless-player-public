@@ -720,42 +720,10 @@ final class MultiSourceStore: ObservableObject {
             AppLog.error("下载", "HLS 播放列表里没有分段")
             throw MultiSourceError.unplayable("HLS 播放列表没有分段")
         }
-        AppLog.log("下载", "HLS 共 \(segments.count) 段(含 init),开始拼接")
-        let part = dest.appendingPathExtension("part")
-        try? FileManager.default.removeItem(at: part)
-        guard FileManager.default.createFile(atPath: part.path, contents: nil),
-              let handle = try? FileHandle(forWritingTo: part) else {
-            throw MultiSourceError.unplayable("HLS 临时文件创建失败")
-        }
-        var written: Int64 = 0
-        var lastMilestone = 0
-        do {
-            for (index, segment) in segments.enumerated() {
-                let data = try await fetchHLSSegment(segment, index: index,
-                                                     total: segments.count)
-                try handle.write(contentsOf: data)
-                written += Int64(data.count)
-                // 进度:估算总大小封顶 99%;没估算就按段数
-                let fraction = estimatedBytes > 0
-                    ? min(0.99, Double(written) / Double(estimatedBytes))
-                    : min(0.99, Double(index + 1) / Double(segments.count))
-                fractions[key] = max(fractions[key] ?? 0, fraction)
-                let pct = Int(fraction * 100)
-                for mark in [25, 50, 75, 90]
-                where pct >= mark && mark > lastMilestone {
-                    lastMilestone = mark
-                    AppLog.log("下载", "HLS \(dest.lastPathComponent) 进度 \(mark)%(\(written)B,第 \(index + 1)/\(segments.count) 段)")
-                }
-            }
-            try handle.close()
-        } catch {
-            try? handle.close()
-            try? FileManager.default.removeItem(at: part)
-            throw error
-        }
-        try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.moveItem(at: part, to: dest)
-        AppLog.log("下载", "HLS 拼接完成 \(dest.lastPathComponent)(\(written)B)")
+        AppLog.log("下载", "HLS 共 \(segments.count) 段(含 init),开始并行拼接")
+        try await downloadSegments(segments, to: dest, key: key,
+                                   estimatedBytes: estimatedBytes,
+                                   label: "HLS")
     }
 
     /// 递归解析:master -> 最高码率 variant;media -> 分段列表
@@ -883,8 +851,125 @@ final class MultiSourceStore: ObservableObject {
         return (offset, length)
     }
 
-    private func fetchHLSSegment(_ segment: HLSSegment, index: Int,
-                                 total: Int, label: String = "HLS")
+    /// 分段并行下载+按序拼接(HLS/DASH 共用)。
+    /// 串行一段一段下是缓存慢的主因(每段一个 RTT+慢启动);
+    /// 改并发 8 路滑动窗口:init 段先单独下并落盘,其余并行下、
+    /// 下完先缓冲、按序号依次写文件。缓冲上限 16 段防内存涨
+    /// (首段卡住时不无限往后下)。进度按已下载字节(含缓冲)
+    /// 更新,失败段在 fetchSegment 内重试一次,仍失败整首报错。
+    private func downloadSegments(_ segments: [HLSSegment], to dest: URL,
+                                  key: String, estimatedBytes: Int64,
+                                  label: String) async throws {
+        let part = dest.appendingPathExtension("part")
+        try? FileManager.default.removeItem(at: part)
+        guard FileManager.default.createFile(atPath: part.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: part) else {
+            throw MultiSourceError.unplayable("\(label) 临时文件创建失败")
+        }
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 900
+        config.httpMaximumConnectionsPerHost = 8
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        var downloaded: Int64 = 0   // 已下字节(含缓冲未写)
+        var written: Int64 = 0      // 已按序写盘字节
+        var lastMilestone = 0
+        func noteProgress(completed: Int) {
+            let fraction = estimatedBytes > 0
+                ? min(0.99, Double(downloaded) / Double(estimatedBytes))
+                : min(0.99, Double(completed) / Double(segments.count))
+            fractions[key] = max(fractions[key] ?? 0, fraction)
+            let pct = Int(fraction * 100)
+            for mark in [25, 50, 75, 90]
+            where pct >= mark && mark > lastMilestone {
+                lastMilestone = mark
+                AppLog.log("下载", "\(label) \(dest.lastPathComponent) 进度 \(mark)%(已下\(downloaded)B,\(completed)/\(segments.count) 段)")
+            }
+        }
+
+        do {
+            // init 段先下先写(文件头,也是连通性探针)
+            let initData = try await Self.fetchSegment(
+                segments[0], index: 0, total: segments.count,
+                label: label, session: session)
+            try handle.write(contentsOf: initData)
+            downloaded += Int64(initData.count)
+            written += Int64(initData.count)
+            noteProgress(completed: 1)
+
+            if segments.count > 1 {
+                let concurrency = 8
+                let maxAhead = 16  // 最多领先待写序号 16 段
+                var buffer: [Int: Data] = [:]
+                var nextWrite = 1
+                var nextLaunch = 1
+                var inFlight = 0
+                var completed = 1
+                try await withThrowingTaskGroup(
+                    of: (Int, Data).self
+                ) { group in
+                    while nextLaunch < segments.count,
+                          nextLaunch < nextWrite + maxAhead,
+                          inFlight < concurrency {
+                        let index = nextLaunch
+                        let segment = segments[index]
+                        group.addTask {
+                            (index, try await Self.fetchSegment(
+                                segment, index: index,
+                                total: segments.count,
+                                label: label, session: session))
+                        }
+                        nextLaunch += 1
+                        inFlight += 1
+                    }
+                    while let (index, data) = try await group.next() {
+                        inFlight -= 1
+                        completed += 1
+                        downloaded += Int64(data.count)
+                        buffer[index] = data
+                        // 能按序写的立刻写,释放缓冲
+                        while let ready = buffer.removeValue(
+                            forKey: nextWrite) {
+                            try handle.write(contentsOf: ready)
+                            written += Int64(ready.count)
+                            nextWrite += 1
+                        }
+                        noteProgress(completed: completed)
+                        while nextLaunch < segments.count,
+                              nextLaunch < nextWrite + maxAhead,
+                              inFlight < concurrency {
+                            let launchIndex = nextLaunch
+                            let segment = segments[launchIndex]
+                            group.addTask {
+                                (launchIndex, try await Self.fetchSegment(
+                                    segment, index: launchIndex,
+                                    total: segments.count,
+                                    label: label, session: session))
+                            }
+                            nextLaunch += 1
+                            inFlight += 1
+                        }
+                    }
+                }
+            }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: part)
+            throw error
+        }
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: part, to: dest)
+        AppLog.log("下载", "\(label) 拼接完成 \(dest.lastPathComponent)(\(written)B)")
+    }
+
+    /// 单段下载(失败重试一次)。static 非隔离,并行 TaskGroup 里
+    /// 多段真并发;session 由调用方建好共用(连接复用+限并发)
+    private static func fetchSegment(_ segment: HLSSegment, index: Int,
+                                     total: Int, label: String,
+                                     session: URLSession)
         async throws -> Data {
         var lastError: Error?
         for attempt in 1...2 {
@@ -898,13 +983,8 @@ final class MultiSourceStore: ObservableObject {
                         "bytes=\(range.offset)-\(range.offset + range.length - 1)",
                         forHTTPHeaderField: "Range")
                 }
-                let config = URLSessionConfiguration.default
-                config.timeoutIntervalForRequest = 30
-                config.timeoutIntervalForResource = 900
-                let session = URLSession(configuration: config)
                 let (location, response) =
                     try await session.download(for: request)
-                session.finishTasksAndInvalidate()
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard status == 200 || status == 206 else {
                     AppLog.warn("下载", "\(label) 第 \(index + 1)/\(total) 段 HTTP \(status)(尝试 \(attempt))")
@@ -942,43 +1022,12 @@ final class MultiSourceStore: ObservableObject {
             AppLog.error("下载", "DASH MPD 里没有分段")
             throw MultiSourceError.unplayable("DASH 清单没有分段")
         }
-        AppLog.log("下载", "DASH 共 \(segments.count) 段(含 init),开始拼接")
-        let part = dest.appendingPathExtension("part")
-        try? FileManager.default.removeItem(at: part)
-        guard FileManager.default.createFile(atPath: part.path, contents: nil),
-              let handle = try? FileHandle(forWritingTo: part) else {
-            throw MultiSourceError.unplayable("DASH 临时文件创建失败")
-        }
-        var written: Int64 = 0
-        var lastMilestone = 0
-        do {
-            for (index, segment) in segments.enumerated() {
-                let data = try await fetchHLSSegment(
-                    segment, index: index, total: segments.count,
-                    label: "DASH")
-                try handle.write(contentsOf: data)
-                written += Int64(data.count)
-                let fraction = estimatedBytes > 0
-                    ? min(0.99, Double(written) / Double(estimatedBytes))
-                    : min(0.99, Double(index + 1) / Double(segments.count))
-                fractions[key] = max(fractions[key] ?? 0, fraction)
-                let pct = Int(fraction * 100)
-                for mark in [25, 50, 75, 90]
-                where pct >= mark && mark > lastMilestone {
-                    lastMilestone = mark
-                    AppLog.log("下载", "DASH \(dest.lastPathComponent) 进度 \(mark)%(\(written)B,第 \(index + 1)/\(segments.count) 段)")
-                }
-            }
-            try handle.close()
-        } catch {
-            try? handle.close()
-            try? FileManager.default.removeItem(at: part)
-            throw error
-        }
-        try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.moveItem(at: part, to: dest)
-        AppLog.log("下载", "DASH 拼接完成 \(dest.lastPathComponent)(\(written)B)")
+        AppLog.log("下载", "DASH 共 \(segments.count) 段(含 init),开始并行拼接")
+        try await downloadSegments(segments, to: dest, key: key,
+                                   estimatedBytes: estimatedBytes,
+                                   label: "DASH")
     }
+
 }
 
 // MARK: - DASH MPD 解析
