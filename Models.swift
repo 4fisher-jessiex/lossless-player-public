@@ -1,9 +1,45 @@
 import Foundation
 import UIKit
 
+/// 音源优先级设置:私人服务器优先(默认)/ Qobuz 优先。
+/// 存 UserDefaults,搜索分区顺序、换源兜底链、榜单点歌
+/// 匹配顺序都按它排,改完立即生效。
+enum SourcePriority: String, CaseIterable {
+    case subsonicFirst = "subsonic_first"
+    case qobuzFirst = "qobuz_first"
+
+    static let defaultsKey = "source_priority"
+
+    static var current: SourcePriority {
+        get {
+            let raw = UserDefaults.standard.string(forKey: defaultsKey)
+            return raw.flatMap(SourcePriority.init(rawValue:)) ?? .subsonicFirst
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey)
+        }
+    }
+
+    /// 在线音源按优先级排好的顺序
+    var orderedSources: [TrackSource] {
+        switch self {
+        case .subsonicFirst: return [.subsonic, .qobuz]
+        case .qobuzFirst: return [.qobuz, .subsonic]
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .subsonicFirst: return "私人服务器优先"
+        case .qobuzFirst: return "Qobuz 优先"
+        }
+    }
+}
+
 /// 音源:本地文件 / 私人服务器(Subsonic/Navidrome,自己的歌)/
-/// Qobuz(无损)。只保留这两家在线音源,私人服务器优先。
-/// QQ 音乐只在发现页提供榜单列表,点歌走私人服务器->Qobuz
+/// Qobuz(无损)。只保留这两家在线音源,先后顺序由
+/// SourcePriority 设置决定(默认私人服务器优先)。
+/// QQ 音乐只在发现页提供榜单列表,点歌按优先级去两家
 /// 匹配播放,不作音源。
 enum TrackSource: String, CaseIterable {
     case local
@@ -23,10 +59,13 @@ enum TrackSource: String, CaseIterable {
     /// stream 接口拿原始文件,落点逻辑和 Qobuz 一致。
     var isMultiSource: Bool { self == .subsonic }
 
-    /// 播不了时自动换源的顺序:私人服务器第一(自己的歌,
-    /// 原始音质),再 Qobuz(无损)。两家都没有就报错提示。
-    /// 换到私人服务器时按歌名歌手在服务器搜索匹配,没有就跳过。
-    static let fallbackOrder: [TrackSource] = [.subsonic, .qobuz]
+    /// 播不了时自动换源的顺序:按音源优先级设置排
+    /// (默认私人服务器第一、Qobuz 第二)。两家都没有就
+    /// 报错提示。换到私人服务器时按歌名歌手在服务器
+    /// 搜索匹配,没有就跳过。
+    static var fallbackOrder: [TrackSource] {
+        SourcePriority.current.orderedSources
+    }
 }
 
 /// 一首歌曲:本地文件,或云端曲目(还没下载,边下边播)
@@ -50,7 +89,7 @@ struct Track: Identifiable, Hashable {
     /// 音质信息,如 "FLAC 24bit/192kHz"、"私人服务器 · FLAC"
     var qualityText: String
     /// Qobuz 曲目 id;nil = 非 Qobuz 歌。榜单歌点播时先为 nil,
-    /// 播放前先去私人服务器、再去 Qobuz 搜同名同歌手匹配后填上
+    /// 播放前按音源优先级去两家搜同名同歌手匹配后填上
     var qobuzId: String? = nil
     /// 云端封面图地址(搜索结果/榜单带图时用,本地无封面数据时显示)
     var coverURL: URL? = nil
