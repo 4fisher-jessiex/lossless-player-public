@@ -712,8 +712,11 @@ final class PlayerEngine: NSObject, ObservableObject {
         }
         isBuffering = true
         startTimer()
-        // 1) 按边听模式存歌(下载进库/缓存/纯流不存)
-        if streamMode != .streamOnly {
+        // 1) 按边听模式存歌(下载进库/缓存/纯流不存)。
+        // Deezer 例外:加密文件没法流播,纯流模式也要下到
+        // 临时目录解密才能播(cacheTrack 内部处理落点),
+        // 之前纯流模式直接跳过,Deezer 永远播不了。
+        if streamMode != .streamOnly || track.effectiveSource == .deezer {
             multi.cacheTrack(track, mode: streamMode, priority: true) { [weak self] localURL in
                 Task { @MainActor in
                     guard let self, self.generation == gen,
@@ -755,7 +758,9 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// 否则等缓存结果(下完切本地,失败在缓存回调里换源)
     private func streamAddressFailed(_ track: Track, generation gen: Int,
                                      attempt: Int) {
-        if streamMode == .streamOnly || cacheFailed {
+        // Deezer 本来就没流地址,等临时下载解密;纯流模式也等
+        if (streamMode == .streamOnly
+            && track.effectiveSource != .deezer) || cacheFailed {
             handleSourceFailure(track, generation: gen, attempt: attempt)
         } else {
             waitingForCache = true
