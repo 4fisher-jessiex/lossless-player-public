@@ -359,6 +359,187 @@ enum SubsonicService {
         return songs.compactMap { songTrack(from: $0, config: config) }
     }
 
+
+    // MARK: 歌手页 / 专辑栏 / 歌手栏
+
+    struct Playlist: Identifiable {
+        let id: String
+        let name: String
+        let subtitle: String
+        let coverURL: URL?
+        let songCount: Int
+    }
+
+    /// 搜歌手/专辑(search3 带 artistCount/albumCount)
+    static func searchArtistsAlbums(query: String)
+        async -> (artists: [Artist], albums: [Album]) {
+        guard let config = await currentConfig(), config.isValid,
+              let resp = try? await call(
+                config: config, endpoint: "search3.view",
+                params: ["query": query, "songCount": "0",
+                         "artistCount": "20", "albumCount": "20"]),
+              let result = resp["searchResult3"] as? [String: Any] else {
+            return ([], [])
+        }
+        let artists = (result["artist"] as? [[String: Any]] ?? [])
+            .compactMap { item -> Artist? in
+                guard let id = idString(item["id"]) else { return nil }
+                return Artist(
+                    id: id,
+                    name: str(item, ["name", "title"]) ?? "未知歌手",
+                    coverURL: coverURL(
+                        config: config,
+                        coverArt: item["coverArt"] as? String),
+                    albumCount: (item["albumCount"] as? NSNumber)?
+                        .intValue ?? 0)
+            }
+        let albums = (result["album"] as? [[String: Any]] ?? [])
+            .compactMap { album(from: $0, config: config) }
+        AppLog.log("私人服务器",
+                   "搜「\(query)」歌手 \(artists.count) 位专辑 \(albums.count) 张")
+        return (artists, albums)
+    }
+
+    /// 歌手热门歌曲 getTopSongs;服务器不支持就退回搜歌筛歌手
+    static func artistTopTracks(name: String) async -> [SourceTrack] {
+        if let config = await currentConfig(), config.isValid,
+           let resp = try? await call(
+            config: config, endpoint: "getTopSongs.view",
+            params: ["artist": name, "count": "20"]),
+           let songs = (resp["topSongs"] as? [String: Any])?["song"]
+            as? [[String: Any]] {
+            let tracks = songs.compactMap {
+                songTrack(from: $0, config: config)
+            }
+            if !tracks.isEmpty {
+                AppLog.log("私人服务器",
+                           "歌手「\(name)」热门歌曲 \(tracks.count) 首")
+                return tracks
+            }
+        }
+        let searched = await search(query: name) ?? []
+        return Array(searched.filter {
+            ArtistMatch.score($0.artist, name) >= 2
+        }.prefix(20))
+    }
+
+    /// 歌手专辑:有 id 直接拉;没有按名在歌手列表里找,
+    /// 再不行退回搜专辑筛歌手
+    static func artistAlbums(name: String,
+                             artistId: String?) async -> [Album] {
+        var resolvedId = artistId
+        if resolvedId == nil {
+            let found = await searchArtistsAlbums(query: name).artists
+            let best = found.max {
+                ArtistMatch.score($0.name, name)
+                    < ArtistMatch.score($1.name, name)
+            }
+            if let best, ArtistMatch.score(best.name, name) >= 2 {
+                resolvedId = best.id
+            }
+        }
+        if let resolvedId,
+           let albums = try? await artistAlbums(artistId: resolvedId),
+           !albums.isEmpty {
+            AppLog.log("私人服务器",
+                       "歌手「\(name)」专辑 \(albums.count) 张")
+            return albums
+        }
+        let searched = await searchArtistsAlbums(query: name).albums
+        return Array(searched.filter {
+            ArtistMatch.score($0.artist, name) >= 2
+        }.prefix(20))
+    }
+
+    static func playlists() async -> [Playlist] {
+        guard let config = await currentConfig(), config.isValid,
+              let resp = try? await call(
+                config: config, endpoint: "getPlaylists.view"),
+              let list = (resp["playlists"] as? [String: Any])?["playlist"]
+                as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { item -> Playlist? in
+            guard let id = idString(item["id"]) else { return nil }
+            let count = (item["songCount"] as? NSNumber)?.intValue ?? 0
+            let comment = str(item, ["comment"]) ?? ""
+            return Playlist(
+                id: id,
+                name: str(item, ["name", "title"]) ?? "歌单",
+                subtitle: count > 0 ? "\(count) 首"
+                    : (comment.isEmpty ? "私人服务器歌单" : comment),
+                coverURL: coverURL(
+                    config: config,
+                    coverArt: item["coverArt"] as? String),
+                songCount: count)
+        }
+    }
+
+    static func playlistSongs(playlistId: String) async -> [SourceTrack] {
+        guard let config = await currentConfig(), config.isValid,
+              let resp = try? await call(
+                config: config, endpoint: "getPlaylist.view",
+                params: ["id": playlistId]),
+              let songs = (resp["playlist"] as? [String: Any])?["entry"]
+                as? [[String: Any]] else {
+            return []
+        }
+        return songs.compactMap { songTrack(from: $0, config: config) }
+    }
+
+    /// 相关歌单:歌单名带歌手名的优先;没有就翻一遍歌单
+    /// (最多 15 张)看里面有没有这位歌手的歌
+    static func artistRelatedPlaylists(name: String) async -> [Playlist] {
+        let all = await playlists()
+        let named = all.filter {
+            ArtistMatch.score($0.name, name) >= 1
+                || ArtistMatch.score($0.subtitle, name) >= 1
+        }
+        if !named.isEmpty {
+            AppLog.log("私人服务器",
+                       "歌手「\(name)」相关歌单 \(named.count) 张(按名)")
+            return Array(named.prefix(20))
+        }
+        var containing: [Playlist] = []
+        for playlist in all.prefix(15) {
+            let songs = await playlistSongs(playlistId: playlist.id)
+            if songs.contains(where: {
+                ArtistMatch.score($0.artist, name) >= 2
+            }) {
+                containing.append(playlist)
+            }
+        }
+        AppLog.log("私人服务器",
+                   "歌手「\(name)」相关歌单 \(containing.count) 张(按曲目)")
+        return containing
+    }
+
+    /// 推荐专辑:最新入库 + 常听(frequent)去重
+    static func recommendedAlbums() async -> [Album] {
+        async let newest = try? albums(type: "newest", size: 20)
+        async let frequent = try? albums(type: "frequent", size: 20)
+        let merged = await (newest ?? []) + (frequent ?? [])
+        var seen: Set<String> = []
+        let result = merged.filter { seen.insert($0.id).inserted }
+        AppLog.log("私人服务器", "推荐专辑 \(result.count) 张")
+        return Array(result.prefix(20))
+    }
+
+    /// 热门歌手:歌手列表按专辑数排(服务器自己的热度)
+    static func hotArtists() async -> [ArtistCardItem] {
+        let all = (try? await artists()) ?? []
+        let sorted = all.sorted { $0.albumCount > $1.albumCount }
+        AppLog.log("私人服务器", "歌手 \(sorted.count) 位")
+        return sorted.prefix(20).map {
+            ArtistCardItem(
+                id: "subsonic-artist:\($0.id)", name: $0.name,
+                subtitle: $0.albumCount > 0
+                    ? "\($0.albumCount) 张专辑" : "私人服务器",
+                coverURL: $0.coverURL, source: .subsonic,
+                subsonicArtistId: $0.id)
+        }
+    }
+
     // MARK: 播放地址 / 歌词
 
     /// stream 接口 format=raw:原始文件不转码(FLAC 原样)。
@@ -521,7 +702,9 @@ enum SubsonicService {
                 (item["duration"] as? NSNumber)?.intValue ?? 0),
             qualityLabel: label,
             extra: suffix,
-            formatInfo: formatInfo)
+            formatInfo: formatInfo,
+            artistId: idString(item["artistId"]),
+            albumId: idString(item["albumId"]))
     }
 }
 
@@ -752,7 +935,7 @@ struct SubsonicLibraryView: View {
         List {
             ForEach(artists) { artist in
                 NavigationLink {
-                    SubsonicArtistView(artist: artist)
+                    ArtistPageView(name: artist.name, subsonicArtistId: artist.id)
                 } label: {
                     HStack(spacing: 12) {
                         RemoteCoverView(url: artist.coverURL, size: 44)
