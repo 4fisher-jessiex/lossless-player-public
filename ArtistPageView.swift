@@ -545,8 +545,7 @@ struct ArtistPageView: View {
             if !loadingSources.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text("正在加载\(loadingSources.map { $0.label }
-                        .sorted().joined(separator: "/"))…")
+                    Text("正在加载" + loadingSources.map { $0.label }.sorted().joined(separator: "/") + "…")
                         .font(.caption)
                         .foregroundStyle(Color(.secondaryLabel))
                 }
