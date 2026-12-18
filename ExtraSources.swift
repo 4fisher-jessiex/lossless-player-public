@@ -1383,43 +1383,6 @@ struct Blowfish {
     }
 }
 
-/// Deezer 边下边解密:下载数据一块块喂进来,攒满 2048 字节
-/// 就按条纹规则解密吐出明文写 .part,解到约 5% 就能边播,
-/// 不用等整文件下完再解密。尾部不满 2048 的块不加密,
-/// finish 时原样吐出。只在下载 delegate 串行队列上用。
-final class DeezerStreamDecryptor: @unchecked Sendable {
-    private let cipher: Blowfish
-    private var buffer = Data()
-    private var chunkIndex = 0
-
-    init(trackId: String) {
-        cipher = Blowfish(key: Blowfish.deezerKey(trackId: trackId))
-    }
-
-    /// 喂一段下载数据,返回可写盘的明文(可能为空,等攒满一块)
-    func feed(_ data: Data) -> Data {
-        buffer.append(data)
-        var out = Data()
-        while buffer.count >= 2048 {
-            let chunk = buffer.prefix(2048)
-            buffer.removeFirst(2048)
-            if chunkIndex % 3 == 0 {
-                out.append(cipher.decryptCBC(Data(chunk)))
-            } else {
-                out.append(chunk)
-            }
-            chunkIndex += 1
-        }
-        return out
-    }
-
-    /// 下载结束:尾巴不满一块,不加密原样吐出
-    func finish() -> Data {
-        defer { buffer.removeAll() }
-        return buffer
-    }
-}
-
     static let pInit: [UInt32] = [
         0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344, 0xA4093822, 0x299F31D0,
         0x082EFA98, 0xEC4E6C89, 0x452821E6, 0x38D01377, 0xBE5466CF, 0x34E90C6C,
@@ -1555,6 +1518,43 @@ final class DeezerStreamDecryptor: @unchecked Sendable {
         0x85CBFE4E, 0x8AE88DD8, 0x7AAAF9B0, 0x4CF9AA7E, 0x1948C25C, 0x02FB8A8C, 0x01C36AE4, 0xD6EBE1F9,
         0x90D4F869, 0xA65CDEA0, 0x3F09252D, 0xC208E69F, 0xB74E6132, 0xCE77E25B, 0x578FDFE3, 0x3AC372E6,
     ]
+}
+
+/// Deezer 边下边解密:下载数据一块块喂进来,攒满 2048 字节
+/// 就按条纹规则解密吐出明文写 .part,解到约 5% 就能边播,
+/// 不用等整文件下完再解密。尾部不满 2048 的块不加密,
+/// finish 时原样吐出。只在下载 delegate 串行队列上用。
+final class DeezerStreamDecryptor: @unchecked Sendable {
+    private let cipher: Blowfish
+    private var buffer = Data()
+    private var chunkIndex = 0
+
+    init(trackId: String) {
+        cipher = Blowfish(key: Blowfish.deezerKey(trackId: trackId))
+    }
+
+    /// 喂一段下载数据,返回可写盘的明文(可能为空,等攒满一块)
+    func feed(_ data: Data) -> Data {
+        buffer.append(data)
+        var out = Data()
+        while buffer.count >= 2048 {
+            let chunk = buffer.prefix(2048)
+            buffer.removeFirst(2048)
+            if chunkIndex % 3 == 0 {
+                out.append(cipher.decryptCBC(Data(chunk)))
+            } else {
+                out.append(chunk)
+            }
+            chunkIndex += 1
+        }
+        return out
+    }
+
+    /// 下载结束:尾巴不满一块,不加密原样吐出
+    func finish() -> Data {
+        defer { buffer.removeAll() }
+        return buffer
+    }
 }
 
 // MARK: - 设置页(Tidal / Deezer 账号区)
