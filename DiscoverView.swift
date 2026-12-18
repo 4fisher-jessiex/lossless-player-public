@@ -21,6 +21,14 @@ final class DiscoverModel: ObservableObject {
     @Published var deezerPlaylists: [DeezerService.Playlist] = []
     @Published var isLoading = false
     @Published var hasLoaded = false
+    /// 正在刷新的板块(标题旁刷新按钮转圈/禁用)
+    @Published var refreshing: Set<Section> = []
+
+    enum Section: Hashable, CaseIterable {
+        case privateNewest, privateRandom
+        case qobuzNew, qobuzHot, qobuzEditor
+        case tidal, deezerChart, deezerPlaylists
+    }
 
     var allEmpty: Bool {
         privateNewest.isEmpty && privateRandom.isEmpty
@@ -32,27 +40,73 @@ final class DiscoverModel: ObservableObject {
     /// 各板块并发加载,挂了的静默为空;哪个先回来哪个先上屏
     /// (逐个赋值,不等最慢的那个,首页更快有内容)。
     /// 私人服务器没配置/Tidal 没登录时对应接口直接空。
-    func load(qobuz: QobuzDownloader) async {
-        guard !isLoading else { return }
+    /// force=true 是下拉刷新:正在加载也重新拉一遍四音源,
+    /// 且等全部拉完才返回(下拉转圈才不会提前结束)。
+    func load(qobuz: QobuzDownloader, force: Bool = false) async {
+        guard force || !isLoading else { return }
         isLoading = true
-        async let privateNewestTask = Self.privateAlbums(type: "newest")
-        async let privateRandomTask = Self.privateAlbums(type: "random")
-        async let newAlbumsTask = qobuz.featuredAlbums(type: "new-releases")
-        async let hotAlbumsTask = qobuz.featuredAlbums(type: "most-streamed")
-        async let playlistsTask = qobuz.featuredPlaylists(type: "editor-picks")
-        async let tidalTask = TidalService.featuredPlaylists()
-        async let deezerChartTask = DeezerService.chartTracks()
-        async let deezerPlaylistsTask = DeezerService.chartPlaylists()
-        deezerChart = await deezerChartTask
-        privateNewest = await privateNewestTask
-        newAlbums = await newAlbumsTask
-        tidalPlaylists = await tidalTask
-        hotAlbums = await hotAlbumsTask
-        editorPlaylists = await playlistsTask
-        privateRandom = await privateRandomTask
-        deezerPlaylists = await deezerPlaylistsTask
+        await withTaskGroup(of: Void.self) { group in
+            for section in Section.allCases {
+                group.addTask { @MainActor in
+                    await self.fetch(section, qobuz: qobuz)
+                }
+            }
+        }
         isLoading = false
         hasLoaded = true
+    }
+
+    /// 单个板块刷新(标题旁按钮):只重拉这一块,不动其他板块
+    func refresh(_ section: Section, qobuz: QobuzDownloader) async {
+        guard !refreshing.contains(section) else { return }
+        await fetch(section, qobuz: qobuz)
+    }
+
+    private func fetch(_ section: Section,
+                       qobuz: QobuzDownloader) async {
+        guard !refreshing.contains(section) else { return }
+        refreshing.insert(section)
+        defer { refreshing.remove(section) }
+        // 刷新失败接口返回空:已有内容时保留旧的,别让板块
+        // 因为一次网络抖动整块消失;首次加载为空照常赋值。
+        switch section {
+        case .privateNewest:
+            let value = await Self.privateAlbums(type: "newest")
+            if !value.isEmpty || privateNewest.isEmpty {
+                privateNewest = value
+            }
+        case .privateRandom:
+            let value = await Self.privateAlbums(type: "random")
+            if !value.isEmpty || privateRandom.isEmpty {
+                privateRandom = value
+            }
+        case .qobuzNew:
+            let value = await qobuz.featuredAlbums(type: "new-releases")
+            if !value.isEmpty || newAlbums.isEmpty { newAlbums = value }
+        case .qobuzHot:
+            let value = await qobuz.featuredAlbums(type: "most-streamed")
+            if !value.isEmpty || hotAlbums.isEmpty { hotAlbums = value }
+        case .qobuzEditor:
+            let value = await qobuz.featuredPlaylists(type: "editor-picks")
+            if !value.isEmpty || editorPlaylists.isEmpty {
+                editorPlaylists = value
+            }
+        case .tidal:
+            let value = await TidalService.featuredPlaylists()
+            if !value.isEmpty || tidalPlaylists.isEmpty {
+                tidalPlaylists = value
+            }
+        case .deezerChart:
+            let value = await DeezerService.chartTracks()
+            if !value.isEmpty || deezerChart.isEmpty {
+                deezerChart = value
+            }
+        case .deezerPlaylists:
+            let value = await DeezerService.chartPlaylists()
+            if !value.isEmpty || deezerPlaylists.isEmpty {
+                deezerPlaylists = value
+            }
+        }
     }
 
     private static func privateAlbums(type: String)
@@ -68,6 +122,8 @@ struct DiscoverHeaderRow: View {
     let title: String
     let source: String
     var onPlayAll: (() -> Void)? = nil
+    var isRefreshing = false
+    var onRefresh: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -78,6 +134,23 @@ struct DiscoverHeaderRow: View {
                 .font(.caption)
                 .foregroundStyle(Color(.secondaryLabel))
             Spacer()
+            if let onRefresh {
+                Button(action: onRefresh) {
+                    if isRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Theme.accent)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(isRefreshing)
+                .accessibilityLabel("刷新\(title)")
+                .frame(minWidth: 32, minHeight: 32)
+                .contentShape(Rectangle())
+            }
             if let onPlayAll {
                 Button(action: onPlayAll) {
                     Label("播放全部", systemImage: "play.fill")
@@ -114,6 +187,10 @@ struct DiscoverAlbumRow: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 2)
         }
+        .onAppear {
+            CoverImageCache.prefetch(
+                urls: albums.map { $0.image?.bestURL }, size: 144)
+        }
     }
 }
 
@@ -140,6 +217,10 @@ struct DiscoverPlaylistRow: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 2)
         }
+        .onAppear {
+            CoverImageCache.prefetch(
+                urls: playlists.map { $0.coverURL }, size: 144)
+        }
     }
 }
 
@@ -163,6 +244,10 @@ struct DiscoverPrivateAlbumRow: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 2)
+        }
+        .onAppear {
+            CoverImageCache.prefetch(
+                urls: albums.map { $0.coverURL }, size: 144)
         }
     }
 }
@@ -194,6 +279,10 @@ struct DiscoverSourcePlaylistRow: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 2)
+        }
+        .onAppear {
+            CoverImageCache.prefetch(
+                urls: items.map { $0.coverURL }, size: 144)
         }
     }
 }
