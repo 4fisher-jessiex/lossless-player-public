@@ -458,11 +458,40 @@ enum TidalService {
         let coverURL: URL?
     }
 
-    private static func coverURL(uuid: String?) -> URL? {
-        guard let uuid, !uuid.isEmpty else { return nil }
-        let path = uuid.replacingOccurrences(of: "-", with: "/")
+    /// Tidal 图片字段是 uuid,要把横杠换斜杠再拼 CDN 地址。
+    /// 歌单封面必须优先 squareImage(方图):image 是宽图,
+    /// 按方图尺寸请求 CDN 会拒绝,界面就只剩灰色占位。
+    /// 750x750 是歌单方图稳定可用的尺寸。
+    private static func coverURL(uuid: String?,
+                                 size: Int = 750) -> URL? {
+        guard var value = uuid?.trimmingCharacters(
+            in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        // 个别返回直接给完整 URL(customImageUrl),别再拼一遍
+        if value.hasPrefix("http://") || value.hasPrefix("https://") {
+            return URL(string: value)
+        }
+        // 已经是斜杠路径的不要重复处理横杠
+        if !value.contains("/") {
+            value = value.replacingOccurrences(of: "-", with: "/")
+        }
         return URL(string:
-            "https://resources.tidal.com/images/\(path)/320x320.jpg")
+            "https://resources.tidal.com/images/\(value)/\(size)x\(size).jpg")
+    }
+
+    /// 从歌单对象里挑封面 uuid:squareImage 优先,其次
+    /// promotions 的 imageId、嵌套 images、宽图 image。
+    private static func playlistCoverURL(
+        _ dict: [String: Any]) -> URL? {
+        let nested = dict["images"] as? [String: Any]
+        return coverURL(uuid:
+            ExtraJSON.string(dict["squareImage"])
+            ?? nested.flatMap { ExtraJSON.string($0["squareImage"]) }
+            ?? ExtraJSON.string(dict["imageId"])
+            ?? ExtraJSON.string(dict["customImageUrl"])
+            ?? ExtraJSON.string(dict["image"])
+            ?? nested.flatMap { ExtraJSON.string($0["image"]) })
     }
 
     private static func parseTrack(_ item: [String: Any]) -> SourceTrack? {
@@ -482,7 +511,7 @@ enum TidalService {
             source: .tidal, sourceId: id, title: title, artist: artist,
             album: album.flatMap { ExtraJSON.string($0["title"]) } ?? "",
             coverURL: coverURL(uuid: album.flatMap {
-                ExtraJSON.string($0["cover"]) }),
+                ExtraJSON.string($0["cover"]) }, size: 320),
             duration: TimeInterval(ExtraJSON.int(item["duration"]) ?? 0),
             qualityLabel: quality)
     }
@@ -501,9 +530,7 @@ enum TidalService {
                 into.append(Playlist(
                     id: uuid, title: title,
                     subtitle: count > 0 ? "\(count) 首" : "Tidal 官方歌单",
-                    coverURL: coverURL(uuid:
-                        ExtraJSON.string(dict["image"])
-                        ?? ExtraJSON.string(dict["squareImage"]))))
+                    coverURL: playlistCoverURL(dict)))
             }
             // promotions 形状:type=PLAYLIST + artifactId/header
             if ExtraJSON.string(dict["type"]) == "PLAYLIST",
@@ -515,8 +542,7 @@ enum TidalService {
                     id: uuid, title: title,
                     subtitle: ExtraJSON.string(dict["text"])
                         ?? "Tidal 官方推荐",
-                    coverURL: coverURL(uuid:
-                        ExtraJSON.string(dict["image"]))))
+                    coverURL: playlistCoverURL(dict)))
             }
             for child in dict.values {
                 collectPlaylists(child, into: &into, seen: &seen)
@@ -549,7 +575,8 @@ enum TidalService {
             var playlists: [Playlist] = []
             var seen: Set<String> = []
             collectPlaylists(dict, into: &playlists, seen: &seen)
-            AppLog.log("Tidal", "发现歌单 \(path) 捞到 \(playlists.count) 张")
+            let withCover = playlists.filter { $0.coverURL != nil }.count
+            AppLog.log("Tidal", "发现歌单 \(path) 捞到 \(playlists.count) 张,有封面 \(withCover) 张")
             if !playlists.isEmpty {
                 return Array(playlists.prefix(20))
             }
