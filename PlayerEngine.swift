@@ -752,15 +752,16 @@ final class PlayerEngine: NSObject, ObservableObject {
         // 2) 同时拿流地址边下边播
         Task { @MainActor in
             do {
-                let (streamURL, quality, ext) =
-                    try await MultiSourceService.streamURL(for: track)
+                let info = try await MultiSourceService.streamInfo(for: track)
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
-                AppLog.log("播放", "\(track.effectiveSource.label)流地址拿到 \(quality) ext=\(ext),开始流播")
+                // HLS(Tidal EMU 的 .m3u8)和直链一样直接给
+                // AVPlayer,原生支持;下载侧另走拼分段
+                AppLog.log("播放", "\(track.effectiveSource.label)流地址拿到 \(info.quality) kind=\(info.kind == .hls ? "HLS" : "直链") ext=\(info.ext),开始流播")
                 var updated = track
-                updated.qualityText = quality
+                updated.qualityText = info.quality
                 self.updateQueueTrack(updated)
-                self.beginStreaming(url: streamURL, generation: gen, attempt: attempt)
+                self.beginStreaming(url: info.url, generation: gen, attempt: attempt)
             } catch {
                 guard self.generation == gen, self.attemptCounter == attempt
                 else { return }
