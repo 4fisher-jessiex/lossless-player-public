@@ -186,8 +186,8 @@ enum TidalAuth {
 //   deezer.getUserData 拿 checkForm + license_token,
 //   song.getData 拿 TRACK_TOKEN,再 POST media.deezer.com/v1/get_url
 //   (formats 依次 FLAC/MP3_320/MP3_128,BF_CBC_STRIPE),
-//   拿到的文件是 Blowfish 条纹加密,必须整文件下完解密后才能播,
-//   所以 Deezer 点播是「下完解密再播」,边听三模式落点不变;
+//   拿到的文件是 Blowfish 条纹加密,边下边解密写 .part,
+//   缓存到约 5% 就起播,边听三模式落点不变;
 //   纯流模式下到临时目录播,不进库不进缓存索引。
 // - Spotify 按 wf 要求不加。
 
@@ -1381,6 +1381,44 @@ struct Blowfish {
         }
         try out.write(to: url, options: .atomic)
     }
+}
+
+/// Deezer 边下边解密:下载数据一块块喂进来,攒满 2048 字节
+/// 就按条纹规则解密吐出明文写 .part,解到约 5% 就能边播,
+/// 不用等整文件下完再解密。尾部不满 2048 的块不加密,
+/// finish 时原样吐出。只在下载 delegate 串行队列上用。
+final class DeezerStreamDecryptor: @unchecked Sendable {
+    private let cipher: Blowfish
+    private var buffer = Data()
+    private var chunkIndex = 0
+
+    init(trackId: String) {
+        cipher = Blowfish(key: Blowfish.deezerKey(trackId: trackId))
+    }
+
+    /// 喂一段下载数据,返回可写盘的明文(可能为空,等攒满一块)
+    func feed(_ data: Data) -> Data {
+        buffer.append(data)
+        var out = Data()
+        while buffer.count >= 2048 {
+            let chunk = buffer.prefix(2048)
+            buffer.removeFirst(2048)
+            if chunkIndex % 3 == 0 {
+                out.append(cipher.decryptCBC(Data(chunk)))
+            } else {
+                out.append(chunk)
+            }
+            chunkIndex += 1
+        }
+        return out
+    }
+
+    /// 下载结束:尾巴不满一块,不加密原样吐出
+    func finish() -> Data {
+        defer { buffer.removeAll() }
+        return buffer
+    }
+}
 
     static let pInit: [UInt32] = [
         0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344, 0xA4093822, 0x299F31D0,
@@ -1765,7 +1803,7 @@ struct DeezerSettingsView: View {
             } header: {
                 Text("Deezer 账号")
             } footer: {
-                Text("填你自己 Deezer 账号的 ARL(网页版登录后 Cookie 里的 arl 值),存钥匙串。需要 Premium 才有 FLAC/320k。填好后首页搜索会多一个「Deezer」分区;Deezer 的歌要下完解密才能播,点播会先下载。")
+                Text("填你自己 Deezer 账号的 ARL(网页版登录后 Cookie 里的 arl 值),存钥匙串。需要 Premium 才有 FLAC/320k。填好后首页搜索会多一个「Deezer」分区;Deezer 的歌边下边解密,缓存到约 5% 就开播。")
             }
             Section {
                 Button {
