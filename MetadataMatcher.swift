@@ -462,28 +462,16 @@ enum MetadataMatcher {
         var id: String
     }
 
-    /// 网易云请求统一机型 iPhone 16 Pro(QQDevice)+ 登录 cookie
+    /// 网易云歌词请求统一机型 iPhone 16 Pro(QQDevice),不带登录 cookie
     private static var neteaseHeaders: [String: String] {
-        get async {
-            var headers = ["Referer": "https://music.163.com",
-                           "User-Agent": QQDevice.userAgent]
-            if let cookie = await NetEaseStore.shared.cookieHeader {
-                headers["Cookie"] = cookie
-            }
-            return headers
-        }
+        ["Referer": "https://music.163.com",
+         "User-Agent": QQDevice.userAgent]
     }
 
-    /// QQ 请求统一机型 iPhone 16 Pro(QQDevice)+ 登录 cookie
+    /// QQ 歌词请求统一机型 iPhone 16 Pro(QQDevice),不带登录 cookie
     private static var qqHeaders: [String: String] {
-        get async {
-            var headers = ["Referer": "https://y.qq.com/",
-                           "User-Agent": QQDevice.userAgent]
-            if let cookie = await QQMusicStore.shared.cookieHeader {
-                headers["Cookie"] = cookie
-            }
-            return headers
-        }
+        ["Referer": "https://y.qq.com/",
+         "User-Agent": QQDevice.userAgent]
     }
 
     /// 简体名优先查(网易/QQ 库里以简体为主);打分阈值 >=3(同 LRCLIB search),
@@ -501,7 +489,7 @@ enum MetadataMatcher {
                 URLQueryItem(name: "limit", value: "10"),
             ]
             guard let url = components.url,
-                  let data = await download(url, headers: await neteaseHeaders),
+                  let data = await download(url, headers: neteaseHeaders),
                   let json = jsonDictionary(data),
                   let result = json["result"] as? [String: Any],
                   let songs = result["songs"] as? [[String: Any]], !songs.isEmpty
@@ -537,7 +525,7 @@ enum MetadataMatcher {
                     URLQueryItem(name: "tv", value: "-1"),
                 ]
                 guard let lyricURL = lyricComponents.url,
-                      let lyricData = await download(lyricURL, headers: await neteaseHeaders),
+                      let lyricData = await download(lyricURL, headers: neteaseHeaders),
                       let lyricJSON = jsonDictionary(lyricData),
                       let lrc = lyricJSON["lrc"] as? [String: Any],
                       let lyric = lrc["lyric"] as? String,
@@ -566,7 +554,7 @@ enum MetadataMatcher {
                 URLQueryItem(name: "w", value: term),
             ]
             guard let url = components.url,
-                  let data = await download(url, headers: await qqHeaders),
+                  let data = await download(url, headers: qqHeaders),
                   let json = jsonDictionaryAllowingJSONP(data),
                   let dataDict = json["data"] as? [String: Any],
                   let songDict = dataDict["song"] as? [String: Any],
@@ -601,7 +589,7 @@ enum MetadataMatcher {
                     URLQueryItem(name: "nobase64", value: "1"),
                 ]
                 guard let lyricURL = lyricComponents.url,
-                      let lyricData = await download(lyricURL, headers: await qqHeaders),
+                      let lyricData = await download(lyricURL, headers: qqHeaders),
                       let lyricJSON = jsonDictionaryAllowingJSONP(lyricData),
                       let lyric = lyricJSON["lyric"] as? String,
                       let cleaned = cleanedLyrics(decodePossibleBase64(lyric))
