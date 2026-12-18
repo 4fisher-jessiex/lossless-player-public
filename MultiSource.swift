@@ -39,6 +39,9 @@ struct SourceTrack: Identifiable {
     let qualityLabel: String
     /// 私人服务器文件后缀(flac/mp3…),下载落盘定扩展名用
     var extra: String? = nil
+    /// 格式/采样率/位深/比特率/大小(搜索结果能拿到的先填,
+    /// 取流/缓存完再修正)
+    var formatInfo: AudioFormatInfo? = nil
 
     var id: String { "\(source.rawValue):\(sourceId)" }
 
@@ -69,7 +72,8 @@ struct SourceTrack: Identifiable {
               coverURL: coverURL,
               source: source,
               sourceId: sourceId,
-              sourceExtra: extra)
+              sourceExtra: extra,
+              formatInfo: formatInfo)
     }
 }
 
@@ -101,6 +105,8 @@ struct StreamInfo {
     /// DASH 的 MPD 原文(manifest 是 base64 内嵌的,没有
     /// 可下载的清单 URL);kind=.dash 时 url 只是占位
     var manifestData: Data? = nil
+    /// 取流拿到的真实格式信息(采样率/位深/比特率/估算大小)
+    var formatInfo: AudioFormatInfo? = nil
 }
 
 struct DownloadPlan {
@@ -111,6 +117,7 @@ struct DownloadPlan {
     let kind: StreamKind
     var manifestData: Data? = nil
     var quality: String = ""
+    var formatInfo: AudioFormatInfo? = nil
 }
 
 enum MultiSourceService {
@@ -181,7 +188,8 @@ enum MultiSourceService {
             let (url, quality, ext) =
                 try await SubsonicService.streamURL(for: track)
             return StreamInfo(url: url, quality: quality, ext: ext,
-                              kind: .direct)
+                              kind: .direct,
+                              formatInfo: track.formatInfo)
         case .tidal: return try await TidalService.streamInfo(for: track)
         case .deezer:
             AppLog.log("取流", "Deezer 无直链,等下载解密")
@@ -197,7 +205,9 @@ enum MultiSourceService {
             let info = try await DeezerService.downloadInfo(for: track)
             AppLog.log("下载", "Deezer 计划 ext=\(info.ext) 需解密 \(AppLog.url(info.url))")
             return DownloadPlan(url: info.url, ext: info.ext,
-                                needsDecrypt: true, kind: .direct)
+                                needsDecrypt: true, kind: .direct,
+                                quality: info.qualityLabel,
+                                formatInfo: info.formatInfo)
         case .subsonic, .tidal:
             let info = try await streamInfo(for: track)
             let kindText = info.kind == .hls ? "HLS拼分段"
@@ -206,7 +216,8 @@ enum MultiSourceService {
             return DownloadPlan(url: info.url, ext: info.ext,
                                 needsDecrypt: false, kind: info.kind,
                                 manifestData: info.manifestData,
-                                quality: info.quality)
+                                quality: info.quality,
+                                formatInfo: info.formatInfo)
         case .local, .qobuz:
             throw MultiSourceError.unplayable("不是多音源曲目")
         }
@@ -272,12 +283,14 @@ final class ProgressiveFeed: @unchecked Sendable {
     var isFinished: Bool { lock.withLock { _finished } }
     var isFailed: Bool { lock.withLock { _failed } }
 
-    /// 起播阈值:约 5% 估算大小,下限 256KB(够 init+前几段
-    /// 解析出时长/解码),上限 2MB(大文件别等太久);
-    /// 估算未知时 1MB。
+    /// 起播阈值:约 5% 估算大小,下限 192KB(够 init+首段
+    /// 解析出时长/解码),上限 768KB。估算常按最高档码率算
+    /// (Qobuz 按 24/192、Tidal 按 FLAC),实际文件小一截时
+    /// 界面进度已过 5% 而阈值还没到,看着像没生效;封顶
+    /// 压到 768KB 后任意音源写满约 5% 必触发。估算未知 512KB。
     var readyThreshold: Int64 {
-        guard estimatedBytes > 0 else { return 1_048_576 }
-        return min(max(estimatedBytes / 20, 262_144), 2_097_152)
+        guard estimatedBytes > 0 else { return 524_288 }
+        return min(max(estimatedBytes / 20, 196_608), 786_432)
     }
     var isReady: Bool {
         lock.withLock { _finished || _writtenBytes >= readyThreshold }
@@ -423,9 +436,15 @@ final class StreamingFileDownloader: NSObject,
                 }
             }
         }
-        return try await withCheckedThrowingContinuation { cont in
-            lock.withLock { continuation = cont }
-            task.resume()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.withLock { continuation = cont }
+                task.resume()
+            }
+        } onCancel: {
+            // 点播抢占预缓存时取消:URLSession 任务取消后
+            // didCompleteWithError 会把 continuation 收尾
+            task.cancel()
         }
     }
 
@@ -543,9 +562,15 @@ final class MultiSourceStore: ObservableObject {
         let cacheOnly: Bool
         /// Deezer 纯流模式:下到临时目录解密播放,不落索引
         var tempOnly: Bool = false
+        /// 预缓存下一首(可被点播抢占取消)
+        var precache: Bool = false
+        var priority: Bool = false
     }
     private var pending: [Job] = []
     private var isProcessing = false
+    /// 正在下的任务(点播抢占预缓存用)
+    private var activeJob: Job?
+    private var activeJobTask: Task<URL, Error>?
     private var activeSession: URLSession?
 
     private var documentsURL: URL {
@@ -641,6 +666,7 @@ final class MultiSourceStore: ObservableObject {
     /// 像 Deezer 一样下到临时目录拼完播,不进库不进索引
     func cacheTrack(_ track: Track, mode: StreamCacheMode, priority: Bool,
                     forceTemp: Bool = false,
+                    precache: Bool = false,
                     onProgressive: ((ProgressiveFeed) -> Void)? = nil,
                     completion: @escaping (URL?) -> Void) {
         let key = track.id
@@ -663,12 +689,21 @@ final class MultiSourceStore: ObservableObject {
             guard track.effectiveSource == .deezer || forceTemp else { return }
             AppLog.log("下载", "\(track.effectiveSource.label) 纯流模式:下到临时目录处理「\(track.title)」")
             handlers[key, default: []].append(completion)
-            enqueue(Job(track: track, cacheOnly: true, tempOnly: true),
+            enqueue(Job(track: track, cacheOnly: true, tempOnly: true,
+                        precache: precache, priority: priority),
                     priority: priority)
             return
         }
         handlers[key, default: []].append(completion)
-        enqueue(Job(track: track, cacheOnly: mode == .cache), priority: priority)
+        enqueue(Job(track: track, cacheOnly: mode == .cache,
+                    precache: precache, priority: priority),
+                priority: priority)
+    }
+
+    /// 当前进行中的喂数通道(播放引擎 tick 兜底轮询用:
+    /// 回调万一丢了,缓存过 5% 也能被捞回来起播)
+    func progressiveFeed(key: String) -> ProgressiveFeed? {
+        feeds[key]
     }
 
     /// 分段拼接建喂数通道;已过阈值立刻触发等着的回调
@@ -704,12 +739,28 @@ final class MultiSourceStore: ObservableObject {
     private func enqueue(_ job: Job, priority: Bool) {
         let key = job.track.id
         if states[key] == .pending || states[key] == .downloading {
-            if priority, let idx = pending.firstIndex(where: { $0.track.id == key }),
-               idx > 0 {
-                let item = pending.remove(at: idx)
-                pending.insert(item, at: 0)
+            if priority {
+                // 点播的正是预缓存那首:升级为点播,别被抢占取消
+                if activeJob?.track.id == key {
+                    activeJob?.precache = false
+                    activeJob?.priority = true
+                }
+                if let idx = pending.firstIndex(where: { $0.track.id == key }) {
+                    var item = pending.remove(at: idx)
+                    item.precache = false
+                    item.priority = true
+                    pending.insert(item, at: 0)
+                }
             }
             return
+        }
+        if priority, let active = activeJob, active.precache,
+           active.track.id != key {
+            // 点播抢占:预缓存下一首占着串行队列,当前歌
+            // 缓存迟迟不开始、5% 起播无从触发。取消预缓存
+            // (下次轮到它再下),点播立刻排到最前。
+            AppLog.log("下载", "点播抢占预缓存:取消「\(active.track.title)」,先下「\(job.track.title)」")
+            activeJobTask?.cancel()
         }
         states[key] = .pending
         fractions[key] = 0
@@ -729,9 +780,13 @@ final class MultiSourceStore: ObservableObject {
             let key = job.track.id
             states[key] = .downloading
             fractions[key] = max(fractions[key] ?? 0, 0.01) // 取流阶段也别显示 0%
-            AppLog.log("下载", "开始 \(job.track.effectiveSource.label)「\(job.track.title)」落点=\(job.tempOnly ? "临时" : (job.cacheOnly ? "缓存" : "音乐库"))")
+            AppLog.log("下载", "开始 \(job.track.effectiveSource.label)「\(job.track.title)」落点=\(job.tempOnly ? "临时" : (job.cacheOnly ? "缓存" : "音乐库"))\(job.precache ? " 预缓存" : "")")
+            activeJob = job
+            // 单独子任务跑:点播抢占时只取消这一首,不动队列循环
+            let task = Task { try await self.download(job) }
+            activeJobTask = task
             do {
-                let dest = try await download(job)
+                let dest = try await task.value
                 AppLog.log("下载", "完成「\(job.track.title)」-> \(dest.lastPathComponent)")
                 if !job.tempOnly {
                     record(key: key, fileURL: dest, cacheOnly: job.cacheOnly)
@@ -745,6 +800,21 @@ final class MultiSourceStore: ObservableObject {
                 progressiveHandlers.removeValue(forKey: key)
                 fireHandlers(key: key, url: dest)
             } catch {
+                let cancelled = error is CancellationError
+                    || (error as? URLError)?.code == .cancelled
+                if cancelled, job.precache {
+                    // 被点播抢占取消的预缓存:不算失败,清状态
+                    // 下次轮到再下;回调照常发 nil(预缓存没人等)
+                    AppLog.log("下载", "预缓存已取消「\(job.track.title)」")
+                    feeds.removeValue(forKey: key)?.fail()
+                    progressiveHandlers.removeValue(forKey: key)
+                    states.removeValue(forKey: key)
+                    fractions.removeValue(forKey: key)
+                    fireHandlers(key: key, url: nil)
+                    activeJob = nil
+                    activeJobTask = nil
+                    continue
+                }
                 feeds.removeValue(forKey: key)?.fail()
                 progressiveHandlers.removeValue(forKey: key)
                 states[key] = .failed
@@ -769,6 +839,8 @@ final class MultiSourceStore: ObservableObject {
                     errorMessage = "「\(job.track.title)」\(reason)"
                 }
             }
+            activeJob = nil
+            activeJobTask = nil
         }
         isProcessing = false
     }
@@ -1135,7 +1207,9 @@ final class MultiSourceStore: ObservableObject {
             for mark in [25, 50, 75, 90]
             where pct >= mark && mark > lastMilestone {
                 lastMilestone = mark
-                AppLog.log("下载", "\(label) \(dest.lastPathComponent) 进度 \(mark)%(已下\(downloaded)B,\(completed)/\(segments.count) 段)")
+                // 已下(含缓冲)与已按序写盘分开记:起播看写盘,
+                // 两者差太多就是首段卡住、后面段先到了
+                AppLog.log("下载", "\(label) \(dest.lastPathComponent) 进度 \(mark)%(已下\(downloaded)B 已写\(written)B 阈值\(feed.readyThreshold)B,\(completed)/\(segments.count) 段)")
             }
         }
 
@@ -1153,8 +1227,12 @@ final class MultiSourceStore: ObservableObject {
             noteProgress(completed: 1)
 
             if segments.count > 1 {
-                let concurrency = 8
-                let maxAhead = 16  // 最多领先待写序号 16 段
+                // 起播前只并发 3 路盯前几段:8 路齐发时首段
+                // 慢一点,后面段全进缓冲,界面进度 27% 但按序
+                // 写盘没过 5% 阈值,看着像没起播。过阈值后
+                // 放开 8 路/领先 16 段全速拼。
+                var concurrency: Int { feed.isReady ? 8 : 3 }
+                var maxAhead: Int { feed.isReady ? 16 : 4 }
                 var buffer: [Int: Data] = [:]
                 var nextWrite = 1
                 var nextLaunch = 1
@@ -1229,6 +1307,10 @@ final class MultiSourceStore: ObservableObject {
                                      total: Int, label: String,
                                      session: URLSession)
         async throws -> Data {
+        final class TaskBox: @unchecked Sendable {
+            var task: URLSessionDataTask?
+        }
+        let segmentTaskBox = TaskBox()
         var lastError: Error?
         for attempt in 1...2 {
             do {
@@ -1241,20 +1323,45 @@ final class MultiSourceStore: ObservableObject {
                         "bytes=\(range.offset)-\(range.offset + range.length - 1)",
                         forHTTPHeaderField: "Range")
                 }
-                let (location, response) =
-                    try await session.download(for: request)
+                let (data, response) = try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation {
+                        (cont: CheckedContinuation<(Data, URLResponse), Error>) in
+                        let task = session.dataTask(with: request) {
+                            data, response, error in
+                            if let error {
+                                cont.resume(throwing: error)
+                            } else if let data, let response {
+                                cont.resume(returning: (data, response))
+                            } else {
+                                cont.resume(throwing: MultiSourceError
+                                    .unplayable("\(label) 分段无响应"))
+                            }
+                        }
+                        // 前几段决定起播,优先级拉满
+                        task.priority = index < 4
+                            ? URLSessionTask.highPriority
+                            : URLSessionTask.defaultPriority
+                        segmentTaskBox.task = task
+                        task.resume()
+                    }
+                } onCancel: {
+                    segmentTaskBox.task?.cancel()
+                }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard status == 200 || status == 206 else {
                     AppLog.warn("下载", "\(label) 第 \(index + 1)/\(total) 段 HTTP \(status)(尝试 \(attempt))")
                     throw MultiSourceError.unplayable(
                         "\(label) 分段 HTTP \(status)")
                 }
-                let data = try Data(contentsOf: location)
                 if index == 0 || (index + 1) % 20 == 0 || index + 1 == total {
                     AppLog.log("下载", "\(label) 第 \(index + 1)/\(total) 段 \(data.count)B \(AppLog.url(segment.url))")
                 }
                 return data
             } catch {
+                if error is CancellationError
+                    || (error as? URLError)?.code == .cancelled {
+                    throw error // 被抢占取消,不重试
+                }
                 lastError = error
                 AppLog.warn("下载", "\(label) 第 \(index + 1)/\(total) 段失败(尝试 \(attempt)):\(error.localizedDescription)")
             }
