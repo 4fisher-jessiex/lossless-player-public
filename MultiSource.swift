@@ -240,6 +240,114 @@ enum MultiSourceService {
     }
 }
 
+/// fMP4(FLAC in MP4)抽帧:Tidal DASH 分段是 init(moov 里
+/// fLaC 采样条目带 dfLa)+ 每段 moof/mdat,mdat 里就是原生
+/// FLAC 帧。实机证明把拼接中的 fMP4 直接喂 AVPlayer 不出声:
+/// 它按 m4a 渐进文件全量扫描建索引(loader 请求全长、把已喂
+/// 数据全消费完再要下一段),8 秒无声,直到拼完切本地才播。
+/// 改抽帧拼原生 FLAC 流(fLaC + dfLa 里的 STREAMINFO 等
+/// 元数据块 + 各段 mdat 帧)喂 loader,和 Qobuz 直链 FLAC
+/// 同一种渐进格式,5% 就能解码出声。缓存文件仍拼 fMP4 落盘。
+enum FMP4FLACExtractor {
+    /// 从 init 段抠 dfLa,拼原生 FLAC 文件头;不是 FLAC 返回 nil
+    static func flacHeader(initData: Data) -> Data? {
+        let b = [UInt8](initData)
+        guard b.count > 16 else { return nil }
+        func u32(_ i: Int) -> Int {
+            (Int(b[i]) << 24) | (Int(b[i + 1]) << 16)
+                | (Int(b[i + 2]) << 8) | Int(b[i + 3])
+        }
+        var i = 4
+        while i + 4 <= b.count {
+            // 找 dfLa box:前 4 字节是 box 大小
+            if b[i] == 0x64, b[i + 1] == 0x66,
+               b[i + 2] == 0x4C, b[i + 3] == 0x61 {
+                let size = u32(i - 4)
+                let payloadStart = i + 4
+                let payloadEnd = i - 4 + size
+                if size >= 8, payloadEnd <= b.count,
+                   let header = buildHeader(
+                       bytes: b, start: payloadStart, end: payloadEnd) {
+                    return header
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// dfLa 是 FullBox:4 字节 version/flags 后跟 FLAC 元数据块
+    /// (每块 1 字节 last+type、3 字节长度、数据),首块必是
+    /// STREAMINFO(type 0,34 字节)。拼 fLaC + 全部元数据块,
+    /// 最后一块置 last 标志。个别实现没 version/flags,两种都试。
+    private static func buildHeader(bytes b: [UInt8],
+                                    start: Int, end: Int) -> Data? {
+        for skip in [4, 0] {
+            var pos = start + skip
+            var blocks: [(Int, Int)] = [] // (起始, 总长含块头)
+            var ok = true
+            while pos + 4 <= end {
+                let type = b[pos] & 0x7F
+                let len = (Int(b[pos + 1]) << 16)
+                    | (Int(b[pos + 2]) << 8) | Int(b[pos + 3])
+                if blocks.isEmpty, type != 0 || len != 34 {
+                    ok = false; break
+                }
+                guard pos + 4 + len <= end else { ok = false; break }
+                blocks.append((pos, 4 + len))
+                pos += 4 + len
+                if b[blocks[blocks.count - 1].0] & 0x80 != 0 { break }
+            }
+            guard ok, !blocks.isEmpty else { continue }
+            var out = Data("fLaC".utf8)
+            for (idx, block) in blocks.enumerated() {
+                var chunk = [UInt8](b[block.0..<(block.0 + block.1)])
+                if idx == blocks.count - 1 {
+                    chunk[0] |= 0x80
+                } else {
+                    chunk[0] &= 0x7F
+                }
+                out.append(contentsOf: chunk)
+            }
+            return out
+        }
+        return nil
+    }
+
+    /// 抽一段里所有 mdat 的载荷(原生 FLAC 帧,按序拼接)
+    static func mdatPayload(segment: Data) -> Data {
+        let b = [UInt8](segment)
+        var out = Data()
+        var offset = 0
+        while offset + 8 <= b.count {
+            var size = (Int(b[offset]) << 24)
+                | (Int(b[offset + 1]) << 16)
+                | (Int(b[offset + 2]) << 8) | Int(b[offset + 3])
+            var header = 8
+            if size == 1 {
+                guard offset + 16 <= b.count else { break }
+                var large: Int64 = 0
+                for k in 0..<8 {
+                    large = (large << 8) | Int64(b[offset + 8 + k])
+                }
+                size = Int(min(large, Int64(b.count - offset)))
+                header = 16
+            } else if size == 0 {
+                size = b.count - offset
+            }
+            guard size >= header else { break }
+            let end = min(offset + size, b.count)
+            if b[offset + 4] == 0x6D, b[offset + 5] == 0x64,
+               b[offset + 6] == 0x61, b[offset + 7] == 0x74,
+               end > offset + header {
+                out.append(contentsOf: b[(offset + header)..<end])
+            }
+            offset += size
+        }
+        return out
+    }
+}
+
 /// 边缓存边播的喂数通道:DASH/HLS 分段按序拼进 .part 文件,
 /// 拼到阈值(约 5%)播放引擎就用 AVAssetResourceLoader 从这个
 /// 增长中的文件喂 AVPlayer,不用等整首拼完。下载侧每写一段
@@ -1131,8 +1239,8 @@ final class MultiSourceStore: ObservableObject {
             }
         }
         do {
-            var concurrency: Int { feed.isReady ? 8 : 3 }
-            var maxAhead: Int { feed.isReady ? 16 : 4 }
+            var concurrency: Int { (feed?.isReady ?? false) ? 8 : 3 }
+            var maxAhead: Int { (feed?.isReady ?? false) ? 16 : 4 }
             var buffer: [Int: Data] = [:]
             var nextWrite = 0
             var nextLaunch = 0
@@ -1360,10 +1468,14 @@ final class MultiSourceStore: ObservableObject {
               let handle = try? FileHandle(forWritingTo: part) else {
             throw MultiSourceError.unplayable("\(label) 临时文件创建失败")
         }
-        // 边缓存边播:拼到约 5% 就通知播放引擎起播
-        let feed = makeFeed(key: key, partURL: part,
-                            estimatedBytes: estimatedBytes)
-        AppLog.log("下载", "\(label) 边拼边播阈值 \(feed.readyThreshold)B(估算 \(estimatedBytes)B)")
+        // 边缓存边播:拼到约 5% 就通知播放引擎起播。feed 等
+        // init 段下完再建:FLAC in MP4 要抽帧拼原生 FLAC 流
+        // 喂播放器(见 FMP4FLACExtractor),feed 指向抽帧文件;
+        // 非 FLAC(AAC 等)仍喂拼接中的 .part。
+        var feed: ProgressiveFeed?
+        var progURL: URL?
+        var progHandle: FileHandle?
+        var progWritten: Int64 = 0
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 900
@@ -1385,7 +1497,7 @@ final class MultiSourceStore: ObservableObject {
                 lastMilestone = mark
                 // 已下(含缓冲)与已按序写盘分开记:起播看写盘,
                 // 两者差太多就是首段卡住、后面段先到了
-                AppLog.log("下载", "\(label) \(dest.lastPathComponent) 进度 \(mark)%(已下\(downloaded)B 已写\(written)B 阈值\(feed.readyThreshold)B,\(completed)/\(segments.count) 段)")
+                AppLog.log("下载", "\(label) \(dest.lastPathComponent) 进度 \(mark)%(已下\(downloaded)B 已写\(written)B 阈值\(feed?.readyThreshold ?? 0)B,\(completed)/\(segments.count) 段)")
             }
         }
 
@@ -1397,8 +1509,31 @@ final class MultiSourceStore: ObservableObject {
             try handle.write(contentsOf: initData)
             downloaded += Int64(initData.count)
             written += Int64(initData.count)
-            if feed.update(written: written) {
-                AppLog.log("下载", "\(label) 已拼 \(written)B 过起播阈值,通知边播")
+            if let header = FMP4FLACExtractor.flacHeader(
+                initData: initData) {
+                let url = URL(fileURLWithPath: dest.path + ".flacprog")
+                try? FileManager.default.removeItem(at: url)
+                if FileManager.default.createFile(
+                    atPath: url.path, contents: nil),
+                   let ph = try? FileHandle(forWritingTo: url) {
+                    try ph.write(contentsOf: header)
+                    progURL = url
+                    progHandle = ph
+                    progWritten = Int64(header.count)
+                    feed = makeFeed(key: key, partURL: url,
+                                    estimatedBytes: estimatedBytes,
+                                    ext: "flac")
+                    AppLog.log("下载", "\(label) FLAC in MP4,抽帧拼原生 FLAC 边播(头 \(header.count)B)")
+                }
+            }
+            if feed == nil {
+                feed = makeFeed(key: key, partURL: part,
+                                estimatedBytes: estimatedBytes)
+            }
+            AppLog.log("下载", "\(label) 边拼边播阈值 \(feed!.readyThreshold)B(估算 \(estimatedBytes)B)")
+            if feed!.update(written: progHandle != nil
+                            ? progWritten : written) {
+                AppLog.log("下载", "\(label) 已拼过起播阈值,通知边播")
             }
             noteProgress(completed: 1)
 
@@ -1407,8 +1542,8 @@ final class MultiSourceStore: ObservableObject {
                 // 慢一点,后面段全进缓冲,界面进度 27% 但按序
                 // 写盘没过 5% 阈值,看着像没起播。过阈值后
                 // 放开 8 路/领先 16 段全速拼。
-                var concurrency: Int { feed.isReady ? 8 : 3 }
-                var maxAhead: Int { feed.isReady ? 16 : 4 }
+                var concurrency: Int { (feed?.isReady ?? false) ? 8 : 3 }
+                var maxAhead: Int { (feed?.isReady ?? false) ? 16 : 4 }
                 var buffer: [Int: Data] = [:]
                 var nextWrite = 1
                 var nextLaunch = 1
@@ -1441,10 +1576,21 @@ final class MultiSourceStore: ObservableObject {
                             forKey: nextWrite) {
                             try handle.write(contentsOf: ready)
                             written += Int64(ready.count)
+                            if let progHandle {
+                                let frames = FMP4FLACExtractor
+                                    .mdatPayload(segment: ready)
+                                if !frames.isEmpty {
+                                    try progHandle.write(
+                                        contentsOf: frames)
+                                    progWritten += Int64(frames.count)
+                                }
+                            }
                             nextWrite += 1
                         }
-                        if feed.update(written: written) {
-                            AppLog.log("下载", "\(label) 已拼 \(written)B 过起播阈值,通知边播")
+                        let feedWritten = progHandle != nil
+                            ? progWritten : written
+                        if feed?.update(written: feedWritten) == true {
+                            AppLog.log("下载", "\(label) 已拼 \(feedWritten)B 过起播阈值,通知边播")
                         }
                         noteProgress(completed: completed)
                         while nextLaunch < segments.count,
@@ -1465,15 +1611,34 @@ final class MultiSourceStore: ObservableObject {
                 }
             }
             try handle.close()
+            try? progHandle?.close()
         } catch {
             try? handle.close()
-            feed.fail()
+            try? progHandle?.close()
+            feed?.fail()
             try? FileManager.default.removeItem(at: part)
+            if let progURL {
+                // 边播可能还在读,延迟删抽帧文件
+                DispatchQueue.global().asyncAfter(
+                    deadline: .now() + 30) {
+                    try? FileManager.default.removeItem(at: progURL)
+                }
+            }
             throw error
         }
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.moveItem(at: part, to: dest)
-        feed.finish(destURL: dest, totalBytes: written)
+        if let progURL {
+            // feed 继续指抽帧文件(偏移和 FLAC 流一致),播放
+            // 引擎随即切本地 dest;抽帧文件延迟清理
+            feed?.finish(destURL: progURL, totalBytes: progWritten)
+            DispatchQueue.global().asyncAfter(
+                deadline: .now() + 120) {
+                try? FileManager.default.removeItem(at: progURL)
+            }
+        } else {
+            feed?.finish(destURL: dest, totalBytes: written)
+        }
         AppLog.log("下载", "\(label) 拼接完成 \(dest.lastPathComponent)(\(written)B)")
     }
 
