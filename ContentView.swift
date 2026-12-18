@@ -1062,6 +1062,32 @@ struct SettingsView: View {
                         .foregroundStyle(Color(.label))
                 }
             }
+
+            Section {
+                NavigationLink {
+                    AppLogView()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.title3)
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("日志")
+                                .font(.body)
+                                .foregroundStyle(Color(.label))
+                            Text("取流/下载/播放每一步,可复制")
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("诊断")
+            } footer: {
+                Text("播不了时先看这里:哪家音源、哪一档、卡在哪一步。日志不记 token/ARL/密码,URL 不带查询串,可以放心复制发出来排查。")
+            }
             MiniPlayerSpacer()
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
