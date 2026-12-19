@@ -26,8 +26,11 @@ final class PlayerProgress: ObservableObject {
 /// 这里从增长中的拼接文件(.part)喂已拼好的字节;还没拼到的
 /// 请求先挂起,下载写盘通知后继续喂,播到未缓存处自然等待
 /// (timeControl=waiting),拼完后按真实总长收尾。
-/// 总长先报估算值(fMP4 时长在 init 段里,进度条不靠它),
-/// 拼完修正。seek 到未缓存处同样挂起等拼到。
+/// contentLength 必须报正数全长(真实总长或估算)+ 随机访问:
+/// 实机证明报未知长度 0 + 顺序读会被 AVPlayer 直接拒绝
+/// (首喂 2B 立刻 item failed -11849),Qobuz/Deezer/Tidal
+/// 抽帧 FLAC 全中招,直到下完报真实长度才出声。
+/// seek 到未缓存处同样挂起等拼到。
 final class ProgressiveResourceLoader: NSObject,
     AVAssetResourceLoaderDelegate, @unchecked Sendable {
     static let scheme = "progressive-cache"
@@ -53,19 +56,18 @@ final class ProgressiveResourceLoader: NSObject,
         shouldWaitForLoadingOfRequestedResource
             loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
         if let info = loadingRequest.contentInformationRequest {
+            // UTI 必须与实际字节一致:FLAC 是 org.xiph.flac,
+            // MP3 public.mp3,M4A com.apple.m4a-audio
+            // (feed.contentType 按 ext 映射,Tidal 抽帧后 ext=flac)。
             info.contentType = feed.contentType
-            if feed.isFinished {
-                info.isByteRangeAccessSupported = true
-                info.contentLength = feed.writtenBytes
-            } else {
-                // 没下完别报估算全长+随机访问:估算比实际大时
-                // AVPlayer 会把已喂数据全扫描消费、等尾部建索引,
-                // 一直不出声(实机 Tidal 25% 还 0:00)。报未知
-                // 长度+顺序读,按直播流边喂边解码;seek 请求
-                // loader 仍按 offset 喂,不受影响。
-                info.isByteRangeAccessSupported = false
-                info.contentLength = 0
-            }
+            // 未下完也报全长+随机访问:真实总长优先
+            // (Qobuz/Deezer 响应头已修正估算),否则估算
+            // (Tidal 抽帧 FLAC/私人服务器)。报 0+顺序读
+            // 实机直接 -11849,别再改回去。估算偏大时
+            // AVPlayer 要尾部数据就挂起等写盘/下完收尾,
+            // FLAC 帧自同步,不靠尾部索引起播。
+            info.isByteRangeAccessSupported = true
+            info.contentLength = feed.reportedContentLength
         }
         lock.withLock {
             pending.append(loadingRequest)
@@ -101,39 +103,63 @@ final class ProgressiveResourceLoader: NSObject,
                 finish(request, error: false)
                 continue
             }
-            let offset = dataRequest.currentOffset
-            let consumed = Int(offset - dataRequest.requestedOffset)
-            let wanted = dataRequest.requestedLength > consumed
-                ? dataRequest.requestedLength - consumed : 0
-            if wanted <= 0, dataRequest.requestedLength > 0 {
+            // 还剩多少没喂:全量请求(requestsAllDataToEndOfResource
+            // 或 requestedLength 超大)按无上限处理,只在下完
+            // 且喂到文件尾时 finish;定长请求喂满才 finish。
+            // 没喂满绝不 finish,增量 respond 后挂起,
+            // 等下次写盘通知继续喂同一请求。
+            let allToEnd = dataRequest.requestsAllDataToEndOfResource
+            var remaining: Int64 = allToEnd
+                ? Int64.max
+                : Int64(dataRequest.requestedLength)
+                    - (dataRequest.currentOffset
+                       - dataRequest.requestedOffset)
+            if remaining <= 0 {
                 finish(request, error: false)
                 continue
             }
-            // 未知长度时 requestedLength 可能为 0/超大:按块喂,
-            // 不 finish,增量 respond 等下次写盘继续
-            let chunk = wanted > 0 ? wanted : 1_048_576
-            if let data = feed.read(offset: offset, length: chunk),
-               !data.isEmpty {
+            var offset = dataRequest.currentOffset
+            while remaining > 0 {
+                // 已被 AVPlayer 取消的请求不再喂/收尾
+                guard lock.withLock({
+                    pending.contains { $0 === request }
+                }) else { break }
+                // 单次 respond 封顶 1MB:已写很多时分块喂,
+                // 不整段读进内存;offset 本地推进,不依赖
+                // currentOffset 同步更新
+                let chunk = Int(min(remaining, 1_048_576))
+                guard let data = feed.read(offset: offset,
+                                           length: chunk),
+                      !data.isEmpty else { break }
                 if servedBytes == 0 {
-                    AppLog.log("AVPlayer", "边播 loader 首喂 \(data.count)B offset=\(offset)")
+                    AppLog.log("AVPlayer", "边播 loader 首喂 \(data.count)B offset=\(offset) 全长=\(feed.reportedContentLength)B type=\(feed.contentType)")
                 }
                 servedBytes += Int64(data.count)
                 dataRequest.respond(with: data)
-                if wanted > 0, data.count >= wanted {
-                    finish(request, error: false)
-                }
-                // 没喂满:留着等下次写盘通知继续喂
-            } else if feed.isFinished {
-                // 拼完了还没数据 = 请求超出文件尾,收尾
+                offset += Int64(data.count)
+                remaining -= Int64(data.count)
+                if data.count < chunk { break } // 已喂到写盘前沿
+            }
+            if remaining <= 0 {
+                finish(request, error: false)
+            } else if feed.isFinished, offset >= feed.writtenBytes {
+                // 下完了且喂到真实文件尾(估算全长偏大时
+                // 请求会超出实际尾部):收尾,不再挂起
                 finish(request, error: false)
             }
-            // 还没拼到:挂起等待
+            // 还没写到请求处:挂起等待写盘通知,不 finish
         }
     }
 
     private func finish(_ request: AVAssetResourceLoadingRequest,
                         error: Bool) {
-        lock.withLock { pending.removeAll { $0 === request } }
+        // 只收尾一次:已被取消/收尾过的请求不再 finishLoading
+        let removed = lock.withLock { () -> Bool in
+            let before = pending.count
+            pending.removeAll { $0 === request }
+            return pending.count < before
+        }
+        guard removed else { return }
         if error {
             request.finishLoading(with: NSError(
                 domain: "ProgressiveCache", code: -1,
@@ -257,6 +283,12 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// 正在边播的 feed(无声超时重启一次用)
     private var activeProgressiveFeed: ProgressiveFeed?
     private var progressiveRestarted = false
+    /// 边播 item 失败冷却:实机 loader 被拒时 tick 每 0.1 秒
+    /// 重启一个新 item、立刻再失败,刷满日志还抢 CPU。
+    /// 失败后先等 2 秒、再等 5 秒重试(期间缓存继续下,
+    /// 数据更多),3 次还失败就不再边播,等下完切本地。
+    private var progressiveFailureCount = 0
+    private var progressiveRetryAfter = Date.distantPast
     private var lastProgressivePollLog = Date.distantPast
     // 无缝衔接:预定下一首(随机模式也提前定好)+ 预加载好的
     // AVPlayerItem/本地文件,切歌时直接换,不等取流/缓存
@@ -575,6 +607,8 @@ final class PlayerEngine: NSObject, ObservableObject {
         cacheFailed = false
         userPausedWhileBuffering = false
         progressiveRestarted = false
+        progressiveFailureCount = 0
+        progressiveRetryAfter = .distantPast
         pendingProgressiveFeed = nil
         precacheRequestedTrackId = nil
         precacheDeferredLoggedTrackId = nil
@@ -1482,6 +1516,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         // 已经在流播出声就别换了(缓存失败不该打断播放)
         guard !streamDidStartPlaying else { return }
         lastFailedAttempt = attempt
+        // 换一家音源重新算边播失败次数
+        progressiveFailureCount = 0
+        progressiveRetryAfter = .distantPast
         triedSources.insert(track.effectiveSource)
         isBuffering = true
         waitingForCache = false
@@ -1584,6 +1621,22 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// 拼完缓存回调切本地续播(均衡器恢复),和直链流播同路。
     /// 收到 5% feed:没在流播就立刻边播;流播抢先在试就先
     /// 存着,流失败/没出声降级时接上,不用等整首缓存完
+    /// 边播失败后还能不能重试:冷却期内不重试,
+    /// 3 次失败后只等下完(feed 完成或切本地),不再重启 item
+    private func progressiveRetryAllowed(feed: ProgressiveFeed) -> Bool {
+        if feed.isFinished { return true }
+        if progressiveFailureCount >= 3 { return false }
+        return Date() >= progressiveRetryAfter
+    }
+
+    private func registerProgressiveFailure() {
+        progressiveFailureCount += 1
+        let cooldown: TimeInterval =
+            progressiveFailureCount == 1 ? 2 : 5
+        progressiveRetryAfter = Date().addingTimeInterval(cooldown)
+        AppLog.warn("播放", "边播 item 失败第 \(progressiveFailureCount) 次,\(progressiveFailureCount >= 3 ? "不再边播重试,等下完切本地" : "\(Int(cooldown)) 秒后再试(缓存继续下)")")
+    }
+
     private func offerProgressive(feed: ProgressiveFeed,
                                   generation gen: Int, attempt: Int) {
         guard generation == gen, attemptCounter == attempt,
@@ -1595,6 +1648,9 @@ final class PlayerEngine: NSObject, ObservableObject {
             AppLog.log("播放", "已在边缓存边播,feed 重复通知忽略")
             return
         }
+        // 失败冷却中:tick 每 0.1 秒都会来问,静默挡回去,
+        // 冷却结束/下完后 tick 自然再起播
+        guard progressiveRetryAllowed(feed: feed) else { return }
         if streamDidStartPlaying {
             // 流已经出声,不打断;存着万一后面断了再接
             pendingProgressiveFeed = feed
@@ -1614,6 +1670,12 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private func beginProgressive(feed: ProgressiveFeed,
                                   generation gen: Int, attempt: Int) {
+        guard progressiveRetryAllowed(feed: feed) else {
+            AppLog.warn("AVPlayer", "边播起播被冷却挡下(失败 \(progressiveFailureCount) 次),等缓存下完")
+            waitingForCache = true
+            isBuffering = true
+            return
+        }
         guard streamPlayer == nil else {
             AppLog.warn("AVPlayer", "边播起播被拒:已有 streamPlayer(已写=\(feed.writtenBytes)B)")
             return
@@ -1651,7 +1713,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         streamStartedAt = Date()
         streamDidStartPlaying = false
 
-        streamStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        // .initial:预加载的下一首 item 可能在切歌前就已失败,
+        // 只听 .new 会错过,卡到无声超时才降级
+        streamStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.generation == gen,
                       self.attemptCounter == attempt,
@@ -1669,8 +1733,13 @@ final class PlayerEngine: NSObject, ObservableObject {
                     AppLog.log("AVPlayer", "item status=其他")
                 }
                 if item.status == .failed {
+                    // teardown 会清 isProgressive,先记下
+                    let wasProgressive = self.isProgressive
+                    if wasProgressive {
+                        self.registerProgressiveFailure()
+                    }
                     self.teardownStream()
-                    if (self.streamMode == .streamOnly && !self.isProgressive) || self.cacheFailed {
+                    if (self.streamMode == .streamOnly && !wasProgressive) || self.cacheFailed {
                         // 没缓存可等:走兜底链换下一家音源
                         if let track = self.currentTrack {
                             self.handleSourceFailure(track, generation: gen,
@@ -1856,7 +1925,8 @@ final class PlayerEngine: NSObject, ObservableObject {
                 } else {
                     feed = nil
                 }
-                if let feed, feed.isReady, !feed.isFailed {
+                if let feed, feed.isReady, !feed.isFailed,
+                   progressiveRetryAllowed(feed: feed) {
                     AppLog.log("播放", "tick 兜底:缓存已过 5%(进度=\(Int((cacheProgress ?? 0) * 100))% 已写=\(feed.writtenBytes)B),起播")
                     offerProgressive(feed: feed, generation: generation,
                                      attempt: attemptCounter)
@@ -1864,7 +1934,7 @@ final class PlayerEngine: NSObject, ObservableObject {
                           Date().timeIntervalSince(lastProgressivePollLog) > 2 {
                     lastProgressivePollLog = Date()
                     if let feed {
-                        AppLog.warn("播放", "缓存进度 \(Int((cacheProgress ?? 0) * 100))% 未起播:已写=\(feed.writtenBytes)B 阈值=\(feed.readyThreshold)B 估算=\(feed.estimatedBytes)B 完成=\(feed.isFinished ? "是" : "否") waiting=\(waitingForCache ? "是" : "否") streamPlayer=\(streamPlayer == nil ? "无" : "有")")
+                        AppLog.warn("播放", "缓存进度 \(Int((cacheProgress ?? 0) * 100))% 未起播:已写=\(feed.writtenBytes)B 阈值=\(feed.readyThreshold)B 估算=\(feed.estimatedBytes)B 完成=\(feed.isFinished ? "是" : "否") 边播失败=\(progressiveFailureCount)次 waiting=\(waitingForCache ? "是" : "否") streamPlayer=\(streamPlayer == nil ? "无" : "有")")
                     } else {
                         AppLog.warn("播放", "缓存进度 \(Int((cacheProgress ?? 0) * 100))% 未起播:没有 feed(下载还没开始?队列被占) waiting=\(waitingForCache ? "是" : "否")")
                     }
@@ -1880,6 +1950,8 @@ final class PlayerEngine: NSObject, ObservableObject {
                     isBuffering = false
                     fallbackStatus = nil // 换源成功出声,提示撤掉
                     consecutiveFailures = 0
+                    progressiveFailureCount = 0
+                    progressiveRetryAfter = .distantPast
                 }
                 if isPlaying { currentTime = min(t, max(duration, t)) }
             }
