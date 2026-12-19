@@ -399,6 +399,22 @@ final class ProgressiveFeed: @unchecked Sendable {
     var isFinished: Bool { lock.withLock { _finished } }
     var isFailed: Bool { lock.withLock { _failed } }
 
+    /// 报给 AVPlayer 的 contentLength:必须是正数全长。
+    /// 实机证明未下完报 0 + 顺序读会被直接拒绝
+    /// (item failed -11849 Operation Stopped,首喂 2B 就死)。
+    /// 有真实总长(Qobuz/Deezer 响应头修正过估算)就报真实值,
+    /// 只有估算(Tidal 抽帧 FLAC/私人服务器)就报估算;
+    /// 估算缺失或已被写盘超过时按已写外推,绝不报 0、
+    /// 也不报已写字节本身(那会被当成文件已到尾)。
+    /// 下完后报真实总长收尾。
+    var reportedContentLength: Int64 {
+        lock.withLock {
+            if _finished { return max(_writtenBytes, 1) }
+            if estimatedBytes > _writtenBytes { return estimatedBytes }
+            return max(_writtenBytes * 4, _writtenBytes + 1_048_576)
+        }
+    }
+
     /// 起播阈值:约 5% 估算大小,下限 192KB(够 init+首段
     /// 解析出时长/解码),上限 768KB。估算常按最高档码率算
     /// (Qobuz 按 24/192、Tidal 按 FLAC),实际文件小一截时
