@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import DownloaderKit
 
 /// Qobuz 标签页:token 登录 + 搜索(全部/歌曲/歌手/专辑/歌单)+ 下载。
 /// 状态全在 QobuzDownloader 里,切到其他标签页回来搜索结果和下载进度都还在。
@@ -260,10 +261,6 @@ struct QobuzView: View {
                         .foregroundStyle(Color(.label))
                         .lineLimit(1)
                     Spacer()
-                    Text(item.isPrecache ? "预缓存"
-                         : (item.isCacheOnly ? "边听缓存" : "下载"))
-                        .font(.caption2)
-                        .foregroundStyle(Theme.accent)
                     Text(qStateLabel(item.state))
                         .font(.footnote)
                         .foregroundStyle(Color(.secondaryLabel))
@@ -271,7 +268,7 @@ struct QobuzView: View {
             }
         } header: {
             HStack {
-                Text("下载 / 缓存队列")
+                Text("下载队列")
                 Spacer()
                 if !qobuz.isDownloading {
                     Button("清空") { qobuz.clearFinishedQueue() }
@@ -385,7 +382,7 @@ struct QobuzView: View {
             Section("歌手") {
                 ForEach(qobuz.searchArtistResults) { a in
                     NavigationLink {
-                        ArtistPageView(name: a.name ?? a.id, qobuzArtistId: a.id)
+                        QArtistDetailView(artistId: a.id, name: a.name ?? a.id)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(qHans(a.name ?? a.id))
@@ -482,7 +479,6 @@ struct QSearchTrackRow: View {
             if player.currentTrack?.qobuzId == item.id {
                 EqualizerBars(isPlaying: player.isPlaying)
             }
-            TrackActionsView(track: qPlayerTrack(from: item))
             Text("FLAC")
                 .font(.caption2.bold())
                 .foregroundStyle(Theme.accent)
@@ -667,11 +663,6 @@ struct QAlbumDetailView: View {
                             if player.currentTrack?.qobuzId == t.id {
                                 EqualizerBars(isPlaying: player.isPlaying)
                             }
-                            TrackActionsView(track: qPlayerTrack(
-                                from: t,
-                                albumTitle: album?.title ?? title,
-                                albumArtist: album?.artist?.name ?? artistName,
-                                coverURL: album?.image?.bestURL))
                             Button {
                                 if let album { qobuz.downloadAlbumTrack(t, album: album) }
                             } label: {
@@ -912,11 +903,6 @@ struct QPlaylistDetailView: View {
                             if player.currentTrack?.qobuzId == t.id {
                                 EqualizerBars(isPlaying: player.isPlaying)
                             }
-                            TrackActionsView(track: qPlayerTrack(
-                                from: t,
-                                albumTitle: playlist?.name ?? name,
-                                albumArtist: t.performer?.name ?? "",
-                                coverURL: nil))
                             Button {
                                 if let playlist {
                                     qobuz.downloadPlaylistTrack(

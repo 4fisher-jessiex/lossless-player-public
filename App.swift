@@ -1,4 +1,5 @@
 import SwiftUI
+import DownloaderKit
 
 @main
 struct LosslessPlayerApp: App {
@@ -8,12 +9,11 @@ struct LosslessPlayerApp: App {
     @StateObject private var multi = MultiSourceStore()
     // 私人服务器配置单例:静态服务层也要读同一份
     @StateObject private var subsonic = SubsonicStore.shared
-    // Tidal/Deezer 凭证单例:静态服务层也要读同一份
-    @StateObject private var extra = ExtraSourceStore.shared
-
-    init() {
-        AppLog.log("App", "播放器启动")
-    }
+    // QQ 音乐登录态单例:静态服务层也要读 cookie
+    @StateObject private var qq = QQMusicStore.shared
+    // 网易云登录态单例:静态服务层也要读 cookie
+    @StateObject private var netease = NetEaseStore.shared
+    @StateObject private var downloadList = DownloadListStore()
 
     var body: some Scene {
         WindowGroup {
@@ -23,12 +23,9 @@ struct LosslessPlayerApp: App {
                 .environmentObject(qobuz)
                 .environmentObject(multi)
                 .environmentObject(subsonic)
-                .environmentObject(extra)
-                .task {
-                    // 启动自动自检四音源账号状态(日志+设置页徽标)
-                    await AccountHealthStore.shared.checkAll(
-                        qobuz: qobuz, reason: "启动")
-                }
+                .environmentObject(qq)
+                .environmentObject(netease)
+                .environmentObject(downloadList)
             // 不强制深色:跟随系统黑夜/白天模式
         }
     }

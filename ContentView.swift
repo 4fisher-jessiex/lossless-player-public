@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+import DownloaderKit
 
 /// 全局主题:橙色强调 + 自适应系统颜色(跟随黑夜/白天模式)
 enum Theme {
@@ -21,7 +22,6 @@ struct ContentView: View {
     @State private var showNowPlaying = false
     @State private var selectedTab = 0
     @State private var rescanTask: Task<Void, Never>?
-    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         tabView
@@ -51,12 +51,6 @@ struct ContentView: View {
         .onChange(of: multi.downloadFinishedCount) { _, _ in
             scheduleRescan()
         }
-        .onChange(of: scenePhase) { _, phase in
-            // 从「文件」App 拷完歌回来:自动重扫,不用手动导入
-            if phase == .active {
-                Task { await library.rescan() }
-            }
-        }
     }
 
     /// 每下完一首刷新音乐库;防抖 1.5 秒,连下多首时只在最后一首后扫一次
@@ -79,13 +73,13 @@ struct ContentView: View {
             .tag(0)
 
             NavigationStack {
-                AlbumBrowseView()
+                AlbumListView()
             }
             .tabItem { Label("专辑", systemImage: "square.stack") }
             .tag(1)
 
             NavigationStack {
-                ArtistBrowseView()
+                ArtistListView()
             }
             .tabItem { Label("歌手", systemImage: "person.crop.circle") }
             .tag(2)
@@ -100,7 +94,6 @@ struct ContentView: View {
         .sheet(isPresented: $showNowPlaying) {
             NowPlayingView()
                 .environmentObject(player)
-                .environmentObject(qobuz)
         }
         .alert("播不了", isPresented: Binding(
             get: { player.errorMessage != nil },
@@ -182,7 +175,6 @@ struct SongListView: View {
     @EnvironmentObject var player: PlayerEngine
     @EnvironmentObject var qobuz: QobuzDownloader
     @EnvironmentObject var subsonic: SubsonicStore
-    @EnvironmentObject var extra: ExtraSourceStore
     @Binding var showImporter: Bool
     @Binding var selectedTab: Int
     @Binding var showNowPlaying: Bool
@@ -193,20 +185,13 @@ struct SongListView: View {
     @State private var qobuzSearchFailed = false
     @State private var searchedQuery = ""
     @State private var searchTask: Task<Void, Never>?
-    // 私人服务器搜索状态:挂了的静默隐藏该区
+    // 多音源搜索:每家独立状态,谁先回来谁先显示,挂了的静默隐藏
     @State private var sourceResults: [TrackSource: [SourceTrack]] = [:]
     @State private var sourceSearching: Set<TrackSource> = []
     @State private var sourceSearchedQuery: [TrackSource: String] = [:]
     @State private var expandedSections: Set<String> = []
     @State private var discoverRefreshToken = 0
     @StateObject private var discover = DiscoverModel()
-    @ObservedObject private var userLibrary = UserLibraryStore.shared
-    /// 音源优先级(设置页改,这里决定搜索分区顺序,改完立即生效)
-    @AppStorage(SourcePriority.defaultsKey)
-    private var sourcePriorityRaw = SourcePriority.subsonicFirst.rawValue
-    private var sourcePriority: SourcePriority {
-        SourcePriority(rawValue: sourcePriorityRaw) ?? .subsonicFirst
-    }
     @FocusState private var searchFocused: Bool
     @State private var lastCollapseSignal = Date.distantPast
 
@@ -400,12 +385,8 @@ struct SongListView: View {
                 .onChanged { _ in postCollapseSignal() }
         )
         .refreshable {
-            // 下拉刷新:四音源推荐重新拉 + 本地曲库重扫,
-            // 两边都等完转圈才结束
-            async let discoverTask: Void =
-                discover.load(qobuz: qobuz, force: true)
-            async let rescanTask: Void = library.rescan()
-            _ = await (discoverTask, rescanTask)
+            discoverRefreshToken += 1
+            await library.rescan()
         }
     }
 
@@ -413,7 +394,6 @@ struct SongListView: View {
 
     @ViewBuilder
     private var discoverRows: some View {
-        userLibraryEntryRow
         if subsonic.isConfigured {
             subsonicEntryRow
         }
@@ -433,118 +413,35 @@ struct SongListView: View {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         }
-        // 中文板块排最前:官方推荐多英文,华语单先露脸
-        if !discover.qobuzChinese.isEmpty {
-            discoverHeader("中文歌单", "Qobuz 华语精选", section: .qobuzChinese)
-            DiscoverPlaylistRow(playlists: discover.qobuzChinese)
-                .discoverRowStyle()
-        }
-        if !discover.tidalChinese.isEmpty {
-            discoverHeader("中文歌单", "Tidal 华语精选", section: .tidalChinese)
-            DiscoverSourcePlaylistRow(items: discover.tidalChinese.map {
-                playlist in
-                DiscoverSourcePlaylistRow.Item(
-                    id: "tidal-cn:\(playlist.id)",
-                    title: playlist.title,
-                    subtitle: playlist.subtitle,
-                    coverURL: playlist.coverURL,
-                    loadTracks: {
-                        await TidalService.playlistTracks(uuid: playlist.id)
-                    })
-            })
-            .discoverRowStyle()
-        }
-        if !discover.deezerChinese.isEmpty {
-            discoverHeader("中文歌单", "Deezer 华语精选", section: .deezerChinese)
-            DiscoverSourcePlaylistRow(items: discover.deezerChinese.map {
-                playlist in
-                DiscoverSourcePlaylistRow.Item(
-                    id: "deezer-cn:\(playlist.id)",
-                    title: playlist.title,
-                    subtitle: playlist.subtitle,
-                    coverURL: playlist.coverURL,
-                    loadTracks: {
-                        await DeezerService.playlistTracks(id: playlist.id)
-                    })
-            })
-            .discoverRowStyle()
-        }
-        if !discover.privateChinese.isEmpty {
-            discoverHeader("华语专辑", "私人服务器", section: .privateChinese)
-            DiscoverPrivateAlbumRow(albums: discover.privateChinese)
-                .discoverRowStyle()
-        }
-        if !discover.privateNewest.isEmpty {
-            discoverHeader("最新入库", "私人服务器", section: .privateNewest)
-            DiscoverPrivateAlbumRow(albums: discover.privateNewest)
-                .discoverRowStyle()
-        }
-        if !discover.privateRandom.isEmpty {
-            discoverHeader("随机专辑", "私人服务器", section: .privateRandom)
-            DiscoverPrivateAlbumRow(albums: discover.privateRandom)
-                .discoverRowStyle()
-        }
         if !discover.newAlbums.isEmpty {
-            discoverHeader("新专辑", "Qobuz 官方推荐", section: .qobuzNew)
+            discoverHeader("新专辑", "Qobuz 官方推荐")
             DiscoverAlbumRow(albums: discover.newAlbums)
                 .discoverRowStyle()
         }
         if !discover.hotAlbums.isEmpty {
-            discoverHeader("热门专辑", "Qobuz 大家都在听", section: .qobuzHot)
+            discoverHeader("热门专辑", "Qobuz 大家都在听")
             DiscoverAlbumRow(albums: discover.hotAlbums)
                 .discoverRowStyle()
         }
         if !discover.editorPlaylists.isEmpty {
-            discoverHeader("编辑精选歌单", "Qobuz 官方推荐", section: .qobuzEditor)
+            discoverHeader("编辑精选歌单", "Qobuz 官方推荐")
             DiscoverPlaylistRow(playlists: discover.editorPlaylists)
                 .discoverRowStyle()
         }
-        if !discover.tidalPlaylists.isEmpty {
-            discoverHeader("官方推荐歌单", "Tidal", section: .tidal)
-            DiscoverSourcePlaylistRow(items: discover.tidalPlaylists.map {
-                playlist in
-                DiscoverSourcePlaylistRow.Item(
-                    id: "tidal:\(playlist.id)",
-                    title: playlist.title,
-                    subtitle: playlist.subtitle,
-                    coverURL: playlist.coverURL,
-                    loadTracks: {
-                        await TidalService.playlistTracks(uuid: playlist.id)
-                    })
-            })
-            .discoverRowStyle()
-        }
-        chartRows(title: "热门单曲", source: "Deezer 官方榜单",
-                  tracks: discover.deezerChart)
-        if !discover.deezerPlaylists.isEmpty {
-            discoverHeader("热门歌单", "Deezer 官方推荐", section: .deezerPlaylists)
-            DiscoverSourcePlaylistRow(items: discover.deezerPlaylists.map {
-                playlist in
-                DiscoverSourcePlaylistRow.Item(
-                    id: "deezer:\(playlist.id)",
-                    title: playlist.title,
-                    subtitle: playlist.subtitle,
-                    coverURL: playlist.coverURL,
-                    loadTracks: {
-                        await DeezerService.playlistTracks(id: playlist.id)
-                    })
-            })
-            .discoverRowStyle()
-        }
+        chartRows(title: "热歌榜", source: "网易云音乐", tracks: discover.neteaseHot)
+        chartRows(title: "新歌榜", source: "网易云音乐", tracks: discover.neteaseNew)
+        chartRows(title: "热歌榜", source: "QQ 音乐", tracks: discover.qqHot)
+        chartRows(title: "新歌榜", source: "QQ 音乐", tracks: discover.qqNew)
+        chartRows(title: "TOP500", source: "酷狗音乐", tracks: discover.kugouTop)
+        chartRows(title: "热门歌曲", source: "Apple Music · 点歌去其他音源匹配",
+                  tracks: discover.appleHot)
         if discover.hasLoaded && discover.allEmpty && !discover.isLoading {
             emptyDiscoverRow
         }
     }
 
-    private func discoverHeader(
-        _ title: String, _ source: String,
-        section: DiscoverModel.Section) -> some View {
-        DiscoverHeaderRow(
-            title: title, source: source,
-            isRefreshing: discover.refreshing.contains(section),
-            onRefresh: {
-                Task { await discover.refresh(section, qobuz: qobuz) }
-            })
+    private func discoverHeader(_ title: String, _ source: String) -> some View {
+        DiscoverHeaderRow(title: title, source: source)
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 6, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
@@ -552,100 +449,25 @@ struct SongListView: View {
 
     @ViewBuilder
     private func chartRows(title: String, source: String,
-                           tracks: [SourceTrack]) -> some View {
+                           tracks: [ChartTrack]) -> some View {
         if !tracks.isEmpty {
-            DiscoverHeaderRow(
-                title: title, source: source,
-                onPlayAll: {
-                    playSourceTracks(tracks, from: 0, player: player)
-                },
-                isRefreshing: discover.refreshing.contains(.deezerChart),
-                onRefresh: {
-                    Task {
-                        await discover.refresh(.deezerChart, qobuz: qobuz)
-                    }
-                })
-            .onAppear {
-                CoverImageCache.prefetch(
-                    urls: tracks.prefix(10).map { $0.coverURL },
-                    size: 48)
+            DiscoverHeaderRow(title: title, source: source) {
+                playChartTracks(tracks, from: 0, player: player)
             }
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 2, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
             ForEach(Array(tracks.prefix(10).enumerated()),
                     id: \.element.id) { index, item in
-                ChartTrackRow(rank: index + 1, item: item) {
-                    playSourceTracks(tracks, from: index, player: player)
+                ChartTrackRow(rank: index + 1, item: item,
+                              isLast: index == min(tracks.count, 10) - 1) {
+                    playChartTracks(tracks, from: index, player: player)
                 }
                 .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                 .listRowBackground(Color.clear)
                 .listRowSeparatorTint(Theme.separator)
             }
         }
-    }
-
-    /// 收藏 / 自建歌单入口(首页顶部两张卡)
-    private var userLibraryEntryRow: some View {
-        HStack(spacing: 12) {
-            NavigationLink {
-                FavoritesView()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "heart.fill")
-                        .font(.title3)
-                        .foregroundStyle(Theme.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("我的收藏")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(Color(.label))
-                        Text("\(userLibrary.favorites.count) 首")
-                            .font(.caption)
-                            .foregroundStyle(Color(.secondaryLabel))
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color(.secondaryLabel))
-                }
-                .padding(14)
-                .background(Theme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            NavigationLink {
-                UserPlaylistsView()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "music.note.list")
-                        .font(.title3)
-                        .foregroundStyle(Theme.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("我的歌单")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(Color(.label))
-                        Text("\(userLibrary.playlists.count) 张")
-                            .font(.caption)
-                            .foregroundStyle(Color(.secondaryLabel))
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color(.secondaryLabel))
-                }
-                .padding(14)
-                .background(Theme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.top, 14)
-        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
     }
 
     /// 私人服务器入口(配置过才出现):进曲库浏览专辑/歌手
@@ -696,7 +518,7 @@ struct SongListView: View {
                     Text("登录 Qobuz 看官方推荐")
                         .font(.subheadline.bold())
                         .foregroundStyle(Color(.label))
-                    Text("点这里去 Qobuz 页填一次 token;点歌按音源优先级找歌。")
+                    Text("点这里去 Qobuz 页填一次 token;网易云/QQ/酷狗/咪咕不用登录就能播,播不了会自动换其他音源找。")
                         .font(.caption)
                         .foregroundStyle(Color(.secondaryLabel))
                         .multilineTextAlignment(.leading)
@@ -766,7 +588,7 @@ struct SongListView: View {
             Text("还没有本地歌曲")
                 .font(.headline)
                 .foregroundStyle(Color(.label))
-            Text("本地音乐自动读取:在「文件」App 里把歌拷进\n本 App 的 Music 文件夹,回来就会自动出现。\n也可以直接搜歌、点上面的歌单边听边下,\n下载进库的歌自动进这里。")
+            Text("点右上角 + 导入音乐文件(FLAC / MP3 / APE / DSD 等都行),\n或在「文件」App 里把歌拷进本 App 的 Music 文件夹。\n也可以直接搜歌、点上面的榜单边听边下。")
                 .font(.subheadline)
                 .foregroundStyle(Color(.secondaryLabel))
                 .multilineTextAlignment(.center)
@@ -807,13 +629,12 @@ struct SongListView: View {
         }
     }
 
-    // MARK: 搜索结果(本地始终第一,之后私人服务器/Qobuz 按音源优先级排)
+    // MARK: 搜索结果(本地 / 私人服务器 / Qobuz / 网易云 / QQ音乐 / 酷狗 / 咪咕,分区显示,Qobuz 在线音源里排第一)
 
     private static let sectionPreviewCount = 8
 
     @ViewBuilder
     private var searchSections: some View {
-        artistCandidateSection
         // 本地
         sectionHeaderRow(title: "本地音乐", source: "\(filtered.count) 首",
                          sectionKey: "local", totalCount: filtered.count)
@@ -823,91 +644,12 @@ struct SongListView: View {
             localTrackRows(visibleItems(filtered, sectionKey: "local"))
         }
 
-        // 私人服务器/Qobuz 按优先级排,其后 Tidal、Deezer
-        // (填了凭证才出现分区)
-        if sourcePriority == .qobuzFirst {
-            qobuzSection
-            if subsonic.isConfigured {
-                sourceSection(.subsonic)
-            }
-        } else {
-            if subsonic.isConfigured {
-                sourceSection(.subsonic)
-            }
-            qobuzSection
+        // 私人服务器(配置过才搜,自己的歌原始音质)
+        if subsonic.isConfigured {
+            sourceSection(.subsonic)
         }
-        if extra.tidalConfigured {
-            sourceSection(.tidal)
-        }
-        if extra.deezerConfigured {
-            sourceSection(.deezer)
-        }
-    }
 
-
-    /// 搜索歌手入口:从本地/Qobuz/各音源结果里认出歌手名,
-    /// 点进歌手页看热门歌曲/专辑/相关歌单(四音源聚合)
-    private var artistCandidates: [ArtistCardItem] {
-        var scored: [(item: ArtistCardItem, score: Int)] = []
-        var seen: Set<String> = []
-        func add(name: String, subtitle: String, coverURL: URL?,
-                 source: TrackSource, localTracks: [Track] = [],
-                 qobuzId: String? = nil) {
-            let trimmed = name.trimmingCharacters(
-                in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            let score = ArtistMatch.score(trimmed, trimmedQuery)
-            guard score >= 1 else { return }
-            let key = ArtistMatch.normalize(trimmed)
-            guard seen.insert(key).inserted else { return }
-            scored.append((ArtistCardItem(
-                id: "search-artist:\(key)", name: qHans(trimmed),
-                subtitle: subtitle, coverURL: coverURL, source: source,
-                localTracks: localTracks, qobuzArtistId: qobuzId), score))
-        }
-        let localGrouped = Dictionary(
-            grouping: filtered, by: { $0.artist })
-        for (name, tracks) in localGrouped {
-            add(name: name, subtitle: "本地 \(tracks.count) 首",
-                coverURL: tracks.first?.coverURL, source: .local,
-                localTracks: tracks)
-        }
-        for item in qobuzResults {
-            add(name: item.performer?.name ?? "",
-                subtitle: "Qobuz 歌手",
-                coverURL: item.album?.image?.bestURL, source: .qobuz,
-                qobuzId: item.performer?.id)
-        }
-        for (source, results) in sourceResults {
-            for item in results {
-                add(name: item.artist,
-                    subtitle: "\(source.label)歌手",
-                    coverURL: item.coverURL, source: source)
-            }
-        }
-        return scored.sorted {
-            $0.score == $1.score
-                ? $0.item.name < $1.item.name
-                : $0.score > $1.score
-        }.prefix(6).map { $0.item }
-    }
-
-    @ViewBuilder
-    private var artistCandidateSection: some View {
-        let candidates = artistCandidates
-        if !candidates.isEmpty {
-            sectionHeaderRow(title: "歌手",
-                             source: "热门歌曲 · 专辑 · 相关歌单",
-                             sectionKey: "artists",
-                             totalCount: candidates.count)
-            ArtistCardRow(items: candidates)
-                .discoverRowStyle()
-        }
-    }
-
-    /// Qobuz 分区(无损,需登录)
-    @ViewBuilder
-    private var qobuzSection: some View {
+        // Qobuz(无损,需登录)
         sectionHeaderRow(title: "Qobuz", source: "无损 FLAC · 点歌边听边播",
                          sectionKey: "qobuz", totalCount: qobuzResults.count,
                          searching: isQobuzSearching)
@@ -963,6 +705,10 @@ struct SongListView: View {
             }
         }
 
+        // 网易云 / QQ音乐 / 酷狗 / 咪咕(不用登录,无账号多为 128k/320k;排在 Qobuz 之后)
+        ForEach([TrackSource.netease, .qq, .kugou, .migu], id: \.self) { source in
+            sourceSection(source)
+        }
     }
 
     @ViewBuilder
@@ -970,13 +716,9 @@ struct SongListView: View {
         let results = sourceResults[source] ?? []
         let searching = sourceSearching.contains(source)
         let searched = sourceSearchedQuery[source] == trimmedQuery
-        let subtitle: String = {
-            switch source {
-            case .tidal: return "FLAC 优先 · 点歌边听边播"
-            case .deezer: return "FLAC · 点歌先下载解密再播"
-            default: return "你的服务器 · 原始音质 · 点歌边听边播"
-            }
-        }()
+        let subtitle = source == .subsonic
+            ? "你的服务器 · 原始音质 · 点歌边听边播"
+            : "在线歌曲 · 点歌边听边播"
         // 还没搜完先不占位;搜完没结果(或接口挂了)静默隐藏整区
         if searching && results.isEmpty {
             sectionHeaderRow(title: source.label,
@@ -1064,7 +806,7 @@ struct SongListView: View {
         .listRowSeparator(.hidden)
     }
 
-    // MARK: 在线搜索(输入防抖 0.7 秒,各音源独立出结果)
+    // MARK: 多音源并发搜索(输入防抖 0.7 秒,各区独立出结果)
 
     private func scheduleSearches() {
         searchTask?.cancel()
@@ -1093,14 +835,11 @@ struct SongListView: View {
         if subsonic.isConfigured {
             Task { await runSourceSearch(.subsonic, query: query) }
         }
-        if extra.tidalConfigured {
-            Task { await runSourceSearch(.tidal, query: query) }
-        }
-        if extra.deezerConfigured {
-            Task { await runSourceSearch(.deezer, query: query) }
-        }
         if qobuz.isLoggedIn {
             Task { await runQobuzSearch(query) }
+        }
+        for source in [TrackSource.netease, .qq, .kugou, .migu] {
+            Task { await runSourceSearch(source, query: query) }
         }
     }
 
@@ -1137,37 +876,98 @@ struct SongListView: View {
 
 // MARK: - 设置
 
-/// 设置页:音源优先级 + 边听模式三选一 + 私人服务器 + 缓存管理 + 播放模式 + 补全入口
+/// 登录结果提示条:成功/失败/过期都明确告诉用户,别静默
+enum LoginToastKind {
+    case success
+    case failure
+    case warning
+
+    var icon: String {
+        switch self {
+        case .success: return "checkmark.circle.fill"
+        case .failure: return "xmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .success: return Theme.accent
+        case .failure: return Color.red
+        case .warning: return Theme.accent
+        }
+    }
+}
+
+struct LoginToast: Identifiable, Equatable {
+    let id = UUID()
+    let message: String
+    let kind: LoginToastKind
+}
+
+/// 设置页顶部浮动提示条:毛玻璃 + 橙色主题,深浅色自适应
+struct LoginToastView: View {
+    let toast: LoginToast
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: toast.kind.icon)
+                .font(.title3)
+                .foregroundStyle(toast.kind.color)
+            Text(toast.message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Color(.label))
+                .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Theme.accent.opacity(0.45), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.15), radius: 12, y: 4)
+        .padding(.horizontal, 16)
+    }
+}
+
+/// 设置页:边听模式三选一 + 缓存管理 + 播放模式 + 补全入口
 struct SettingsView: View {
     @EnvironmentObject var library: LibraryManager
     @EnvironmentObject var player: PlayerEngine
     @EnvironmentObject var qobuz: QobuzDownloader
     @EnvironmentObject var multi: MultiSourceStore
     @EnvironmentObject var subsonic: SubsonicStore
-    @EnvironmentObject var extra: ExtraSourceStore
-    @ObservedObject private var health = AccountHealthStore.shared
+    @EnvironmentObject var qq: QQMusicStore
+    @EnvironmentObject var netease: NetEaseStore
+    @State private var showQQLogin = false
+    @State private var showQQLogoutConfirm = false
+    @State private var showNetEaseLogin = false
+    @State private var showNetEaseLogoutConfirm = false
     @State private var cacheSize: Int64 = 0
     @State private var showClearCacheConfirm = false
-    /// 音源优先级,存 UserDefaults,改完立即生效
-    @AppStorage(SourcePriority.defaultsKey)
-    private var sourcePriorityRaw = SourcePriority.subsonicFirst.rawValue
+    @State private var loginToast: LoginToast?
+    @State private var loginToastTask: Task<Void, Never>?
+
+    /// 弹一条登录提示,4.5 秒后自动消失(成功时弹窗还要 1.2 秒才关);
+    /// 新提示覆盖旧的并重新计时
+    private func showLoginToast(_ message: String, _ kind: LoginToastKind) {
+        loginToastTask?.cancel()
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            loginToast = LoginToast(message: message, kind: kind)
+        }
+        loginToastTask = Task {
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                loginToast = nil
+            }
+        }
+    }
 
     var body: some View {
         List {
-            Section {
-                Picker("音源优先级", selection: $sourcePriorityRaw) {
-                    ForEach(SourcePriority.allCases, id: \.rawValue) { priority in
-                        Text(priority.label).tag(priority.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .tint(Theme.accent)
-            } header: {
-                Text("音源优先级")
-            } footer: {
-                Text("搜索分区、榜单点歌和播不了自动换源,私人服务器和 Qobuz 先按这里排,其后依次 Tidal、Deezer。本地音乐始终排第一。")
-            }
-
             Section {
                 ForEach(StreamCacheMode.allCases) { mode in
                     modeRow(mode)
@@ -1175,7 +975,7 @@ struct SettingsView: View {
             } header: {
                 Text("边听模式")
             } footer: {
-                Text("默认边听边缓存。点播在线歌曲(私人服务器/Qobuz/Tidal/Deezer)时怎么存。四家音源都缓存到约 5% 就开播(Deezer 边下边解密),不用等整首下完;下一首预缓存等当前歌起播且缓存不忙时才开始,不抢当前。纯流模式 Deezer/Tidal DASH 下到临时目录边播。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
+                Text("点播在线歌曲(Qobuz/网易云/QQ音乐/酷狗/咪咕/私人服务器)时怎么存。切换后对之后点播的歌生效;已经下载进库的歌不受影响。手动点下载按钮的歌始终下载进音乐库。")
             }
 
             Section {
@@ -1192,14 +992,12 @@ struct SettingsView: View {
                                 .font(.body)
                                 .foregroundStyle(Color(.label))
                             Text(subsonic.isConfigured
-                                 ? health.status(for: .subsonic).detail
+                                 ? (subsonic.serverInfo ?? "已配置")
                                  : "未配置 · Navidrome 等 Subsonic 协议")
                                 .font(.caption)
                                 .foregroundStyle(Color(.secondaryLabel))
                                 .lineLimit(1)
                         }
-                        Spacer()
-                        AccountStatusBadge(source: .subsonic)
                     }
                     .padding(.vertical, 2)
                 }
@@ -1210,6 +1008,12 @@ struct SettingsView: View {
                         Label("浏览服务器曲库", systemImage: "music.note.list")
                             .foregroundStyle(Color(.label))
                     }
+                    NavigationLink {
+                        DownloadListView()
+                    } label: {
+                        Label("清单下载(自动/手动)", systemImage: "list.bullet.rectangle")
+                            .foregroundStyle(Color(.label))
+                    }
                 }
             } header: {
                 Text("私人服务器")
@@ -1218,85 +1022,133 @@ struct SettingsView: View {
             }
 
             Section {
-                HStack(spacing: 12) {
-                    Image(systemName: "waveform.badge.magnifyingglass")
-                        .font(.title3)
-                        .foregroundStyle(Theme.accent)
-                        .frame(width: 28)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Qobuz")
-                            .font(.body)
-                            .foregroundStyle(Color(.label))
-                        Text(qobuz.isLoggedIn
-                             ? health.status(for: .qobuz).detail
-                             : "未登录 · 去 Qobuz 标签页填 token")
-                            .font(.caption)
-                            .foregroundStyle(Color(.secondaryLabel))
-                            .lineLimit(1)
+                if qq.isLoggedIn {
+                    HStack(spacing: 12) {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(qq.displayName)
+                                .font(.body)
+                                .foregroundStyle(Color(.label))
+                            Text(qq.needsRelogin
+                                 ? "登录可能已过期,请重新扫码"
+                                 : "已登录(\(qq.loginMethodText)) · VIP 歌可播,音质优先 FLAC")
+                                .font(.caption)
+                                .foregroundStyle(qq.needsRelogin
+                                                 ? Color.red
+                                                 : Color(.secondaryLabel))
+                        }
+                        Spacer()
+                        if qq.needsRelogin {
+                            Button("重新扫码") { showQQLogin = true }
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.accent)
+                        }
                     }
-                    Spacer()
-                    AccountStatusBadge(source: .qobuz)
+                    .padding(.vertical, 2)
+                    Button(role: .destructive) {
+                        showQQLogoutConfirm = true
+                    } label: {
+                        Label("退出 QQ 音乐登录", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                } else {
+                    Button {
+                        showQQLogin = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "qrcode")
+                                .font(.title3)
+                                .foregroundStyle(Theme.accent)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("微信/QQ 扫码登录 QQ 音乐")
+                                    .font(.body)
+                                    .foregroundStyle(Color(.label))
+                                Text("未登录 · 登录后 VIP 歌可播,音质优先 FLAC")
+                                    .font(.caption)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.vertical, 2)
             } header: {
-                Text("Qobuz")
+                Text("QQ 音乐账号")
             } footer: {
-                Text("启动和进设置页会自动检测四家音源账号状态;Tidal token 临期自动续,过期徽标会变红提示重登。")
+                Text("用微信或手机 QQ 扫码登录你的会员账号(弹窗顶部可切换,默认微信),机型固定为 iPhone 16 Pro。登录态只存本机钥匙串,过期后重新扫码即可。")
             }
 
             Section {
-                NavigationLink {
-                    TidalSettingsView()
-                } label: {
+                if netease.isLoggedIn {
                     HStack(spacing: 12) {
-                        Image(systemName: "waveform")
+                        Image(systemName: "person.crop.circle.fill")
                             .font(.title3)
                             .foregroundStyle(Theme.accent)
                             .frame(width: 28)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Tidal")
+                            Text(netease.displayName)
                                 .font(.body)
                                 .foregroundStyle(Color(.label))
-                            Text(extra.tidalConfigured
-                                 ? health.status(for: .tidal).detail
-                                 : "未配置 · 登录或填 access token")
+                            Text(netease.needsRelogin
+                                 ? "登录可能已过期,请重新扫码"
+                                 : "已登录 · VIP 歌可播,音质优先无损/Hi-Res")
                                 .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                                .lineLimit(1)
+                                .foregroundStyle(netease.needsRelogin
+                                                 ? Color.red
+                                                 : Color(.secondaryLabel))
                         }
                         Spacer()
-                        AccountStatusBadge(source: .tidal)
-                    }
-                    .padding(.vertical, 2)
-                }
-                NavigationLink {
-                    DeezerSettingsView()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "music.note")
-                            .font(.title3)
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Deezer")
-                                .font(.body)
-                                .foregroundStyle(Color(.label))
-                            Text(extra.deezerConfigured
-                                 ? health.status(for: .deezer).detail
-                                 : "未配置 · 填 ARL")
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                                .lineLimit(1)
+                        if netease.needsRelogin {
+                            Button("重新扫码") { showNetEaseLogin = true }
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.accent)
                         }
-                        Spacer()
-                        AccountStatusBadge(source: .deezer)
                     }
                     .padding(.vertical, 2)
+                    Button(role: .destructive) {
+                        showNetEaseLogoutConfirm = true
+                    } label: {
+                        Label("退出网易云登录", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                } else {
+                    Button {
+                        showNetEaseLogin = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "qrcode")
+                                .font(.title3)
+                                .foregroundStyle(Theme.accent)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("扫码登录网易云音乐")
+                                    .font(.body)
+                                    .foregroundStyle(Color(.label))
+                                Text("未登录 · 登录后 VIP 歌可播,音质优先无损/Hi-Res")
+                                    .font(.caption)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             } header: {
-                Text("Tidal / Deezer")
+                Text("网易云账号")
             } footer: {
-                Text("填你自己账号的凭证(存钥匙串),填好后首页搜索会多出对应分区,能搜能播能下。没填的音源不出现,换源时自动跳过。")
+                Text("用网易云音乐 App 扫码登录你的会员账号,机型固定为 iPhone 16 Pro。登录态只存本机钥匙串,过期后重新扫码即可。")
             }
 
             Section {
@@ -1333,32 +1185,6 @@ struct SettingsView: View {
                         .foregroundStyle(Color(.label))
                 }
             }
-
-            Section {
-                NavigationLink {
-                    AppLogView()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.title3)
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("日志")
-                                .font(.body)
-                                .foregroundStyle(Color(.label))
-                            Text("取流/下载/播放每一步,可复制")
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            } header: {
-                Text("诊断")
-            } footer: {
-                Text("播不了时先看这里:哪家音源、哪一档、卡在哪一步。日志不记 token/ARL/密码,URL 不带查询串,可以放心复制发出来排查。")
-            }
             MiniPlayerSpacer()
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -1366,12 +1192,49 @@ struct SettingsView: View {
         .background(Theme.background)
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            cacheSize = qobuz.cacheSizeBytes()
-            Task {
-                await AccountHealthStore.shared.checkAll(
-                    qobuz: qobuz, reason: "进设置页")
+        .overlay(alignment: .top) {
+            if let loginToast {
+                LoginToastView(toast: loginToast)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
+        }
+        .onAppear { cacheSize = qobuz.cacheSizeBytes() }
+        .onChange(of: qq.needsRelogin) { _, needs in
+            if needs {
+                showLoginToast("QQ 音乐登录已过期,请重新扫码登录", .warning)
+            }
+        }
+        .onChange(of: netease.needsRelogin) { _, needs in
+            if needs {
+                showLoginToast("网易云登录已过期,请重新扫码登录", .warning)
+            }
+        }
+        .sheet(isPresented: $showQQLogin) {
+            QQLoginView { message, kind in
+                showLoginToast(message, kind)
+            }
+            .environmentObject(qq)
+        }
+        .sheet(isPresented: $showNetEaseLogin) {
+            NetEaseLoginView { message, kind in
+                showLoginToast(message, kind)
+            }
+            .environmentObject(netease)
+        }
+        .confirmationDialog("退出网易云登录?", isPresented: $showNetEaseLogoutConfirm,
+                            titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { netease.logout() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("退出后网易云 VIP 歌将播不了,可随时重新扫码登录。")
+        }
+        .confirmationDialog("退出 QQ 音乐登录?", isPresented: $showQQLogoutConfirm,
+                            titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { qq.logout() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("退出后 QQ 音乐 VIP 歌将播不了,可随时重新扫码登录。")
         }
         .confirmationDialog("清除全部缓存?", isPresented: $showClearCacheConfirm,
                             titleVisibility: .visible) {
@@ -1469,7 +1332,6 @@ struct TrackRow: View {
             if isCurrent {
                 EqualizerBars(isPlaying: isPlaying)
             }
-            TrackActionsView(track: track)
             if track.isCloud {
                 Text(track.effectiveSource.label)
                     .font(.caption2.bold())
@@ -1560,7 +1422,7 @@ struct CoverView: View {
 
 // MARK: - 专辑(封面墙)/ 歌手
 
-struct LocalAlbumListView: View {
+struct AlbumListView: View {
     @EnvironmentObject var library: LibraryManager
 
     var albums: [(name: String, artist: String, tracks: [Track])] {
@@ -1609,7 +1471,7 @@ struct LocalAlbumListView: View {
     }
 }
 
-struct LocalArtistListView: View {
+struct ArtistListView: View {
     @EnvironmentObject var library: LibraryManager
 
     var artists: [(name: String, tracks: [Track])] {
@@ -1622,8 +1484,7 @@ struct LocalArtistListView: View {
         List {
             ForEach(artists, id: \.name) { artist in
                 NavigationLink {
-                    ArtistPageView(name: artist.name,
-                                   localTracks: artist.tracks)
+                    TrackCollectionView(title: artist.name, tracks: artist.tracks)
                 } label: {
                     HStack(spacing: 12) {
                         ZStack {

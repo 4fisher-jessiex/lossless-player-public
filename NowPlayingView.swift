@@ -1,4 +1,5 @@
 import SwiftUI
+import DownloaderKit
 
 /// 全屏播放页(Poweramp 风格):封面模糊氛围底 + 大封面 + 音质徽章 +
 /// 进度 + 大圆播放键 + 底部歌词/均衡器/队列
@@ -24,7 +25,7 @@ private struct NowPlayingContent: View {
     var body: some View {
         ZStack {
             background
-            VStack(spacing: 14) {
+            VStack(spacing: 18) {
                 // 顶栏:收起 + 队列计数
                 HStack {
                     Button { dismiss() } label: {
@@ -40,9 +41,6 @@ private struct NowPlayingContent: View {
                         Text("\(player.queuePosition + 1) / \(player.queueTracks.count)")
                             .font(.caption)
                             .foregroundStyle(Color(.secondaryLabel))
-                    }
-                    if let track = player.currentTrack {
-                        TrackActionsView(track: track, iconSize: 19)
                     }
                 }
 
@@ -70,21 +68,19 @@ private struct NowPlayingContent: View {
                             .font(.subheadline)
                             .foregroundStyle(Color(.secondaryLabel))
                             .lineLimit(1)
-                        Text(track.displayAlbum)
-                            .font(.caption)
-                            .foregroundStyle(Color(.secondaryLabel))
-                            .lineLimit(1)
-                        // 格式信息小标签排:音源 + 格式/位深采样率/
-                        // 比特率/大小,能拿到多少显示多少
-                        // 放得下居中一排,放不下横向滚动,不挤压
-                        ViewThatFits(in: .horizontal) {
-                            formatTagRow(track)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                formatTagRow(track)
-                                    .padding(.horizontal, 2)
-                            }
+                        HStack(spacing: 8) {
+                            Text(track.qualityText)
+                                .font(.caption2.bold())
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Theme.accent.opacity(0.15))
+                                .clipShape(Capsule())
+                            Text(track.displayAlbum)
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                                .lineLimit(1)
                         }
-                        .frame(height: 22)
                     }
                     .frame(maxWidth: .infinity)
 
@@ -186,75 +182,6 @@ private struct NowPlayingContent: View {
             QueueView().environmentObject(player)
                 .presentationDetents([.medium, .large])
         }
-    }
-
-    private func formatTagRow(_ track: Track) -> some View {
-        HStack(spacing: 6) {
-            formatTag(track.effectiveSource.label, accent: true)
-            ForEach(formatTags(track), id: \.self) {
-                formatTag($0, accent: false)
-            }
-        }
-    }
-
-    /// 格式标签文字:FLAC / 24bit/192kHz / 1411kbps / 38.2MB
-    private func formatTags(_ track: Track) -> [String] {
-        guard let info = track.formatInfo else {
-            // 还没探到格式信息:退回音质文字去掉音源前缀
-            let quality = track.qualityText
-                .replacingOccurrences(
-                    of: track.effectiveSource.label + " · ", with: "")
-            return quality.isEmpty ? [] : [quality]
-        }
-        var tags: [String] = []
-        if let format = info.format, !format.isEmpty {
-            tags.append(format)
-        }
-        var depthRate: [String] = []
-        if let depth = info.bitDepth, depth > 0 {
-            depthRate.append("\(depth)bit")
-        }
-        if let rate = info.sampleRateHz, rate > 0 {
-            let khz = Double(rate) / 1000
-            depthRate.append(khz.truncatingRemainder(dividingBy: 1) == 0
-                ? String(format: "%.0fkHz", khz)
-                : String(format: "%.1fkHz", khz))
-        }
-        if !depthRate.isEmpty {
-            tags.append(depthRate.joined(separator: "/"))
-        }
-        if let kbps = info.bitrateKbps, kbps > 0 {
-            tags.append("\(kbps)kbps")
-        }
-        if let channels = info.channels, channels > 2 {
-            tags.append("\(channels)声道")
-        }
-        if let size = info.fileSizeBytes, size > 0 {
-            let mb = Double(size) / 1_048_576
-            let text = mb >= 1
-                ? String(format: "%.1fMB", mb)
-                : String(format: "%.0fKB", Double(size) / 1024)
-            tags.append((info.fileSizeEstimated ? "约" : "") + text)
-        }
-        return tags
-    }
-
-    private func formatTag(_ text: String, accent: Bool) -> some View {
-        Text(text)
-            .font(.caption2.weight(accent ? .bold : .medium))
-            .foregroundStyle(accent ? Theme.accent
-                             : Color(.secondaryLabel))
-            .lineLimit(1)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(accent ? Theme.accent.opacity(0.14)
-                        : Color(.label).opacity(0.06))
-            .overlay(
-                Capsule().strokeBorder(
-                    accent ? Theme.accent.opacity(0.25)
-                           : Color(.label).opacity(0.08),
-                    lineWidth: 0.5))
-            .clipShape(Capsule())
     }
 
     /// 云端边下边播状态:换源中 / 缓冲中 / 缓存中 x%
@@ -463,68 +390,38 @@ struct QueueView: View {
 
 struct LyricsView: View {
     @EnvironmentObject var player: PlayerEngine
-    @EnvironmentObject var qobuz: QobuzDownloader
     let track: Track
     @ObservedObject var progress: PlayerProgress
     @State private var lines: [LyricLine] = []
-    @State private var source: String?
-    @State private var isLoading = true
-    @State private var loadToken = 0
 
     var body: some View {
         Group {
             if lines.isEmpty {
                 VStack(spacing: 12) {
-                    if isLoading {
-                        ProgressView()
-                        Text("正在找歌词…")
-                            .foregroundStyle(Color(.secondaryLabel))
-                        Text("原音源 → LRCLIB → 网易云 → QQ")
-                            .font(.caption)
-                            .foregroundStyle(Color(.secondaryLabel))
-                    } else {
-                        Image(systemName: "text.quote")
-                            .font(.largeTitle)
-                            .foregroundStyle(Color(.secondaryLabel))
-                        Text("没有找到歌词")
-                            .foregroundStyle(Color(.secondaryLabel))
-                        Text("六个来源都查过了;也可以把同名 .lrc 和歌曲一起导入")
-                            .font(.caption)
-                            .foregroundStyle(Color(.secondaryLabel))
-                            .multilineTextAlignment(.center)
-                        Button("重新找一次") { loadToken += 1 }
-                            .buttonStyle(.bordered)
-                            .tint(Theme.accent)
-                    }
+                    Image(systemName: "text.quote")
+                        .font(.largeTitle)
+                        .foregroundStyle(Color(.secondaryLabel))
+                    Text("没有歌词")
+                        .foregroundStyle(Color(.secondaryLabel))
+                    Text("把同名 .lrc 文件和歌曲一起导入即可显示")
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 20) {
-                            ForEach(Array(lines.enumerated()),
-                                    id: \.element.id) { index, line in
+                            ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
                                 Text(line.text.isEmpty ? "♪" : line.text)
-                                    .font(isCurrent(index)
-                                          ? .title3.bold() : .body)
+                                    .font(isCurrent(index) ? .title3.bold() : .body)
                                     .multilineTextAlignment(.center)
-                                    .foregroundStyle(isCurrent(index)
-                                        ? Theme.accent
-                                        : Color(.secondaryLabel))
-                                    .scaleEffect(isCurrent(index)
-                                                 ? 1.05 : 1.0)
+                                    .foregroundStyle(isCurrent(index) ? Theme.accent : Color(.secondaryLabel))
+                                    .scaleEffect(isCurrent(index) ? 1.05 : 1.0)
                                     .id(index)
                                     .onTapGesture {
-                                        if let t = line.time {
-                                            player.seek(to: t)
-                                        }
+                                        if let t = line.time { player.seek(to: t) }
                                     }
-                            }
-                            if let source {
-                                Text("歌词来源:\(source)")
-                                    .font(.caption2)
-                                    .foregroundStyle(
-                                        Color(.tertiaryLabel))
                             }
                         }
                         .padding(.vertical, 120)
@@ -536,23 +433,13 @@ struct LyricsView: View {
                             proxy.scrollTo(newIndex, anchor: .center)
                         }
                     }
-                    .onAppear {
-                        if let index = currentIndex {
-                            proxy.scrollTo(index, anchor: .center)
-                        }
-                    }
                 }
             }
         }
-        .task(id: "\(track.id)|\(track.url.path)|\(loadToken)") {
-            isLoading = true
-            let resolved = await LyricsResolver.shared.resolve(
-                track: track, qobuz: qobuz, force: loadToken > 0)
-            guard !Task.isCancelled else { return }
-            lines = resolved?.lines ?? []
-            source = resolved?.source
-            isLoading = false
-        }
+        .onAppear { lines = LyricsLoader.load(for: track) }
+        .onChange(of: track.id) { _, _ in lines = LyricsLoader.load(for: track) }
+        // 云端歌缓存下完切本地文件后 url 变了,歌词这时才有,要重读
+        .onChange(of: track.url) { _, _ in lines = LyricsLoader.load(for: track) }
     }
 
     private var currentIndex: Int? {

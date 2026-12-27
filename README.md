@@ -1,7 +1,7 @@
 # 无损播放器 (LosslessPlayer)
 
 iPhone 本地无损音乐播放器,原创实现,体验参考 Poweramp 的大封面播放页 + 底部播放条。
-播 Qobuz 下载的 FLAC 24/192 + 同名 .lrc 歌词。
+为 wf 定制:播 Qobuz 下载的 FLAC 24/192 + 同名 .lrc 歌词。
 
 ## 功能(第一版)
 
@@ -40,15 +40,14 @@ Info.plist / LaunchScreen.storyboard / project.yml (xcodegen)
 所以 workflow 打包前用 plistlib 注入 `UILaunchStoryboardName`、`UIFileSharingEnabled`、
 `LSSupportsOpeningDocumentsInPlace`、`UIBackgroundModes=[audio]`、`CFBundleDisplayName`。
 
-## 编译
+## 下一步(等 GitHub token 重连)
 
-GitHub Actions 自动编译未签名 IPA(产物 `LosslessPlayer-unsigned` artifact),
-下载后 ESign 签名安装(免费证书 7 天,到期重签;歌曲在沙盒里,
-重装同包名 App 数据保留,删 App 则歌曲一并没了,重要歌曲别只存这一份)。
-
-Qobuz app 凭证不入库:CI 从 GitHub Secrets(`QOBUZ_APP_ID` / `QOBUZ_APP_SECRET`)
-生成 `Secrets.generated.swift` 注入(已 .gitignore);未设置时 Qobuz 功能降级不可用,
-其他功能不受影响。
+1. wf 重连 GitHub classic token(repo + workflow 权限)后,新建私有仓库
+   (建议名 `lossless-player`),把本目录全部文件推到 main 分支。
+2. Actions 自动编译,产物 `LosslessPlayer-unsigned` artifact 里是未签名 IPA。
+3. 下载 IPA → ESign 签名安装(免费证书 7 天,到期重签;歌曲在沙盒里,
+   重装同包名 App 数据保留,删 App 则歌曲一并没了,重要歌曲别只存这一份)。
+4. 首次打开点右上角 + 导入几首 FLAC + .lrc 验证:播放、后台、锁屏、歌词、EQ。
 
 ## 已知限制 / 待实机验证
 
@@ -59,3 +58,18 @@ Qobuz app 凭证不入库:CI 从 GitHub Secrets(`QOBUZ_APP_ID` / `QOBUZ_APP_SECR
 - 无专辑封面时显示占位图标;无歌词时有提示文案。
 - 未做:播放列表、文件夹浏览、淡入淡出、无缝播放、桌面小组件。
 
+## 模块结构(2026-12-27 拆分)
+
+下载器已拆成独立模块 `DownloaderKit`(framework target),播放器 App
+只通过公开接口使用它:
+
+- **DownloaderKit**:`Models.swift`(共享曲目模型)、`QobuzService.swift`、
+  `MultiSource.swift`、`Subsonic.swift`、`QQMusicLogin.swift`、
+  `NetEaseLogin.swift`、`MetadataMatcher.swift`、`DownloadList.swift`
+  (清单同步:导入清单后自动/手动从私人服务器逐首下载)。
+- **App 层**:播放引擎、曲库、全部 SwiftUI 界面(含下载器相关界面
+  `DownloaderViews.swift` / `QobuzView.swift`)。模块不依赖播放器界面,
+  界面依赖模块,单向依赖。
+
+构建优化:Release 剥符号(STRIP_STYLE=all)、图标打包时由
+`scripts/make_icon.py` 生成、IPA 用 zip -9 压缩。

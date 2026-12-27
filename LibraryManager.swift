@@ -1,11 +1,10 @@
 import Foundation
 import AVFoundation
-import Darwin
+import UIKit
+import ImageIO
+import DownloaderKit
 
-/// 音乐库:自动读取沙盒 Documents(含 Music 子目录、
-/// 「文件」App 拷进来的),不用手动导入——启动自动扫,
-/// 目录变化(拷入/删除/下载落盘)自动刷新,回前台也重扫。
-/// 手动导入按钮保留作兜底。
+/// 音乐库:扫描沙盒 Documents(含「文件」App 拷进来的),解析标签
 @MainActor
 final class LibraryManager: ObservableObject {
     @Published var tracks: [Track] = []
@@ -13,10 +12,18 @@ final class LibraryManager: ObservableObject {
     @Published var importMessage: String?
     @Published var matchingText: String? // 联网补全进度,如「正在补全封面歌词 2/10」
 
+    /// iOS 系统(AVAudioFile)能直接解码的格式。APE/OGG/DSF/WMA 等
+    /// 系统解不了的不要进曲库列表,点了也播不了,只会让人以为文件坏了;
+    /// 导入时遇到这类格式会明确提示先转 FLAC。
     nonisolated static let audioExtensions: Set<String> = [
-        "flac", "mp3", "m4a", "m4b", "aac", "wav", "aiff", "aif", "caf", "alac",
-        "ogg", "oga", "opus", "ape", "wma", "dsf", "dff", "wv", "tta", "tak",
-        "mka", "mp2", "amr", "3gp", "mp4", "mov", "mid", "midi",
+        "flac", "mp3", "m4a", "m4b", "aac", "wav", "aiff", "aif", "caf",
+        "alac", "mp2", "amr", "3gp", "mp4", "mov",
+    ]
+
+    /// 认得出是音频、但 iPhone 系统解不了的格式(导入时给明确提示)
+    nonisolated static let unsupportedExtensions: Set<String> = [
+        "ogg", "oga", "opus", "ape", "wma", "dsf", "dff", "wv", "tta",
+        "tak", "mka", "mid", "midi",
     ]
 
     var documentsURL: URL {
@@ -28,138 +35,63 @@ final class LibraryManager: ObservableObject {
         return url
     }
 
-    // 自动监听:Documents 及各子目录的文件变化
-    private var watchSources: [DispatchSourceFileSystemObject] = []
-    private var watchDebounce: Task<Void, Never>?
-    /// 上次扫描的音频文件指纹(路径+大小+修改时间),
-    /// 没变就跳过全量重扫,免得补封面/歌词写文件
-    /// 触发监听后自己扫自己、来回打转
-    private var lastFingerprint: String?
-    private var rescanPending = false
-
     init() {
         Task { await rescan() }
     }
 
-    /// 重新扫描 Documents 下所有音频文件(自动监听/回前台/
-    /// 下载完成/下拉刷新都会走到这)。指纹没变直接跳过;
-    /// 正在扫时又来请求,记一笔扫完再补扫一次,不丢变化。
+    /// 重新扫描 Documents 下所有音频文件
     func rescan() async {
-        if isScanning {
-            rescanPending = true
-            return
-        }
         isScanning = true
         let root = documentsURL
         _ = musicURL // 确保 Music 文件夹存在,方便从「文件」App 往里拷
-        let scan = await Task.detached(priority: .userInitiated) {
-            () -> (urls: [URL], dirs: [URL],
-                   fingerprint: String) in
+        let found = await Task.detached(priority: .userInitiated) { () async -> [Track] in
             var urls: [URL] = []
-            var dirs: [URL] = [root]
-            var fingerprintParts: [String] = []
             if let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [
-                    .isRegularFileKey, .isDirectoryKey,
-                    .fileSizeKey, .contentModificationDateKey],
+                at: root, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
                 options: [.skipsHiddenFiles]
             ) {
                 for case let url as URL in enumerator {
-                    let values = try? url.resourceValues(forKeys: [
-                        .isDirectoryKey, .fileSizeKey,
-                        .contentModificationDateKey])
-                    if values?.isDirectory == true {
-                        // Cache(边听边缓存)/Covers(补全封面)
-                        // 不进音乐库,也不监听
-                        if url.lastPathComponent == "Cache"
-                            || url.lastPathComponent == "Covers" {
-                            enumerator.skipDescendants()
-                            continue
-                        }
-                        dirs.append(url)
+                    // Cache 是边听边缓存的文件夹,不进音乐库列表
+                    if url.lastPathComponent == "Cache",
+                       (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+                        enumerator.skipDescendants()
                         continue
                     }
-                    if LibraryManager.audioExtensions.contains(
-                        url.pathExtension.lowercased()) {
+                    if LibraryManager.audioExtensions.contains(url.pathExtension.lowercased()) {
                         urls.append(url)
-                        let size = values?.fileSize ?? 0
-                        let mtime = values?
-                            .contentModificationDate?
-                            .timeIntervalSince1970 ?? 0
-                        fingerprintParts.append(
-                            "\(url.path)|\(size)|\(mtime)")
                     }
                 }
             }
-            let fingerprint = fingerprintParts.sorted()
-                .joined(separator: "\n")
-            return (urls, dirs, fingerprint)
-        }.value
-        // 目录监听每次扫完重建:新拷进来的子文件夹也要盯上
-        restartWatching(dirs: scan.dirs)
-        if scan.fingerprint == lastFingerprint,
-           lastFingerprint != nil {
-            isScanning = false
-            await finishRescanIfPending()
-            return
-        }
-        let isFirstScan = lastFingerprint == nil
-        lastFingerprint = scan.fingerprint
-        let scannedURLs = scan.urls
-        let found = await Task.detached(priority: .userInitiated) { () -> [Track] in
             let states = MetadataMatcher.loadStates()
-            return scannedURLs.map {
-                LibraryManager.loadTrack(
-                    url: $0,
-                    cachedAlbum: states[$0.lastPathComponent]?.album)
+            // 并行解析标签:歌多时逐首串行扫是启动慢的主因。
+            // 分批 8 路并发,结果最后统一排序,顺序和串行一致。
+            var found: [Track] = []
+            found.reserveCapacity(urls.count)
+            var start = 0
+            while start < urls.count {
+                let batch = Array(urls[start..<min(start + 8, urls.count)])
+                let batchTracks = await withTaskGroup(of: Track.self) { group in
+                    for url in batch {
+                        group.addTask {
+                            LibraryManager.loadTrack(
+                                url: url,
+                                cachedAlbum: states[url.lastPathComponent]?.album)
+                        }
+                    }
+                    var collected: [Track] = []
+                    for await track in group { collected.append(track) }
+                    return collected
+                }
+                found.append(contentsOf: batchTracks)
+                start += batch.count
             }
-            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            return found
+                .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }.value
-        let oldCount = tracks.count
         tracks = found
         isScanning = false
-        AppLog.log("曲库", "自动扫描完成 \(found.count) 首\(isFirstScan ? "(启动)" : ",原 \(oldCount) 首")")
         // 扫描后自动联网补缺封面/歌词(已查过无结果的不会重试)
         Task { await matchMissing(force: false) }
-        await finishRescanIfPending()
-    }
-
-    private func finishRescanIfPending() async {
-        guard rescanPending else { return }
-        rescanPending = false
-        await rescan()
-    }
-
-    /// 盯住 Documents 和每个子目录:拷入/删除/改名/
-    /// 下载落盘(.part 改名成音频)都会触发,防抖 1.2 秒
-    /// 后自动重扫,连拷多首只扫一次。
-    private func restartWatching(dirs: [URL]) {
-        for source in watchSources { source.cancel() }
-        watchSources = []
-        for dir in dirs {
-            let fd = open(dir.path, O_EVTONLY)
-            guard fd >= 0 else { continue }
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd,
-                eventMask: [.write, .delete, .rename, .extend],
-                queue: .main)
-            source.setEventHandler { [weak self] in
-                self?.scheduleAutoRescan()
-            }
-            source.setCancelHandler { close(fd) }
-            source.resume()
-            watchSources.append(source)
-        }
-    }
-
-    private func scheduleAutoRescan() {
-        watchDebounce?.cancel()
-        watchDebounce = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled, let self else { return }
-            await self.rescan()
-        }
     }
 
     /// 联网补全缺封面/专辑/歌词的歌。force=true 时无视「查过无结果」记录重试。
@@ -237,6 +169,10 @@ final class LibraryManager: ObservableObject {
             var fail: [String] = []
             for url in urls {
                 let ext = url.pathExtension.lowercased()
+                if LibraryManager.unsupportedExtensions.contains(ext) {
+                    fail.append("\(url.lastPathComponent)：iPhone 系统解不了 \(ext.uppercased())，请先转成 FLAC 再导入")
+                    continue
+                }
                 guard LibraryManager.audioExtensions.contains(ext) || ext == "lrc" else { continue }
                 let needsAccess = url.startAccessingSecurityScopedResource()
                 defer { if needsAccess { url.stopAccessingSecurityScopedResource() } }
@@ -336,6 +272,7 @@ final class LibraryManager: ObservableObject {
             cover = try? Data(contentsOf: MetadataMatcher.cachedCoverURL(for: url))
         }
         if album == nil { album = cachedAlbum }
+        cover = shrinkCover(cover)
 
         return Track(
             url: url,
@@ -345,70 +282,8 @@ final class LibraryManager: ObservableObject {
             duration: duration.isFinite ? duration : 0,
             coverData: cover,
             embeddedLyrics: lyrics,
-            qualityText: quality,
-            formatInfo: Self.probeFormatInfo(url: url, duration: duration)
+            qualityText: quality
         )
-    }
-
-
-    /// 探本地文件格式信息(播放页显示):扩展名定格式,
-    /// FLAC 读 STREAMINFO 采样率/位深/声道,其余走
-    /// AVAsset 音轨格式描述 + estimatedDataRate;
-    /// 比特率拿不到就用文件大小/时长算。
-    nonisolated static func probeFormatInfo(
-        url: URL, duration: TimeInterval = 0) -> AudioFormatInfo? {
-        guard url.isFileURL else { return nil }
-        let ext = url.pathExtension.lowercased()
-        var info = AudioFormatInfo(format: ext.isEmpty ? nil : ext.uppercased())
-        if let size = (try? FileManager.default.attributesOfItem(
-            atPath: url.path)[.size] as? NSNumber)?.int64Value, size > 0 {
-            info.fileSizeBytes = size
-        }
-        if ext == "flac", let flac = FLACMetadata.parse(url: url) {
-            if flac.sampleRate > 0 { info.sampleRateHz = flac.sampleRate }
-            if flac.bitsPerSample > 0 { info.bitDepth = flac.bitsPerSample }
-            if flac.channels > 0 { info.channels = flac.channels }
-        }
-        let asset = AVURLAsset(url: url)
-        var assetDuration = duration
-        if assetDuration <= 0 {
-            let d = CMTimeGetSeconds(asset.duration)
-            if d.isFinite, d > 0 { assetDuration = d }
-        }
-        if let audioTrack = asset.tracks(withMediaType: .audio).first {
-            if audioTrack.estimatedDataRate > 0 {
-                info.bitrateKbps = Int(audioTrack.estimatedDataRate / 1000)
-            }
-            for desc in audioTrack.formatDescriptions {
-                let formatDesc = desc as! CMAudioFormatDescription
-                guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
-                    formatDesc)?.pointee else { continue }
-                if info.sampleRateHz == nil, asbd.mSampleRate > 0 {
-                    info.sampleRateHz = Int(asbd.mSampleRate)
-                }
-                if info.bitDepth == nil, asbd.mBitsPerChannel > 0 {
-                    info.bitDepth = Int(asbd.mBitsPerChannel)
-                }
-                if info.channels == nil, asbd.mChannelsPerFrame > 0 {
-                    info.channels = Int(asbd.mChannelsPerFrame)
-                }
-                // m4a 容器里实际编码:ALAC 显示 ALAC,AAC 显示 AAC
-                if ext == "m4a" || ext == "mp4" {
-                    switch asbd.mFormatID {
-                    case kAudioFormatAppleLossless: info.format = "ALAC"
-                    case kAudioFormatMPEG4AAC: info.format = "AAC"
-                    case kAudioFormatFLAC: info.format = "FLAC"
-                    default: break
-                    }
-                }
-                break
-            }
-        }
-        if info.bitrateKbps == nil, let size = info.fileSizeBytes,
-           assetDuration > 0 {
-            info.bitrateKbps = Int(Double(size) * 8 / assetDuration / 1000)
-        }
-        return info.displayLine == nil ? nil : info
     }
 
     /// 拆文件名:去掉开头的曲目号,剩下「歌手 - 歌名」两段则拆开
@@ -428,5 +303,30 @@ final class LibraryManager: ObservableObject {
             // 歌名里可能还有「 - 」,只拆第一段作歌手,其余拼回歌名
             return (parts.dropFirst().joined(separator: " - "), parts[0])
         }
+    }
+}
+
+
+extension LibraryManager {
+    /// 封面瘦身:内嵌封面常有几 MB 原图,整库都捏在内存里很浪费。
+    /// 超过约 600KB 的降采样到最长边 1024px 并转 JPEG,
+    /// 播放页大封面依然清晰,内存占用降一个数量级。
+    nonisolated static func shrinkCover(_ data: Data?) -> Data? {
+        guard let data, data.count > 600_000 else { return data }
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options)
+        else { return data }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1024,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, thumbOptions as CFDictionary),
+              let jpeg = UIImage(cgImage: cgImage)
+                .jpegData(compressionQuality: 0.85),
+              jpeg.count < data.count else { return data }
+        return jpeg
     }
 }

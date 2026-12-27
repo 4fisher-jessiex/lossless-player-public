@@ -2,33 +2,55 @@ name: LosslessPlayer
 options:
   bundleIdPrefix: com.losslessplayer
 targets:
+  # 下载器模块:在线音源/登录/下载队列/清单同步都在这里,
+  # 播放器 App 只通过公开接口用它。界面(SwiftUI 视图)留在 App 层
+  # (DownloaderViews.swift / QobuzView.swift),模块不依赖播放器界面。
+  DownloaderKit:
+    type: framework
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - Models.swift
+      - DownloadList.swift
+      - MetadataMatcher.swift
+      - QobuzService.swift
+      - MultiSource.swift
+      - Subsonic.swift
+      - QQMusicLogin.swift
+      - NetEaseLogin.swift
+      - Secrets.generated.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.losslessplayer.downloaderkit
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        DEFINES_MODULE: "YES"
+        SKIP_INSTALL: "YES"
+        # Release 剥符号:不剥的话符号表占二进制一半多
+        DEPLOYMENT_POSTPROCESSING: "YES"
+        STRIP_INSTALLED_PRODUCT: "YES"
+        STRIP_STYLE: all
+        COPY_PHASE_STRIP: "YES"
   LosslessPlayer:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
     sources:
       - App.swift
-      - AppLog.swift
-      - AccountHealth.swift
-      - Models.swift
       - FLACMetadata.swift
       - Lyrics.swift
       - LibraryManager.swift
-      - MetadataMatcher.swift
       - PlayerEngine.swift
       - ContentView.swift
       - NowPlayingView.swift
-      - QobuzService.swift
       - QobuzView.swift
       - DiscoverView.swift
-      - ArtistPageView.swift
-      - UserLibrary.swift
-      - MultiSource.swift
+      - DownloaderViews.swift
       - CoverCache.swift
-      - Subsonic.swift
-      - ExtraSources.swift
-      - Secrets.generated.swift
       - LaunchScreen.storyboard
+    dependencies:
+      - target: DownloaderKit
+        embed: true
     info:
       path: Info.plist
     settings:
@@ -36,6 +58,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.losslessplayer.app
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
+        DEPLOYMENT_POSTPROCESSING: "YES"
+        STRIP_INSTALLED_PRODUCT: "YES"
+        STRIP_STYLE: all
+        COPY_PHASE_STRIP: "YES"
         # 注意(Qobuz 下载器实测的坑):xcodegen 忽略 info.path 文件内容,
         # INFOPLIST_KEY_* 也不保证生效,最终靠 workflow 里 plistlib 注入。
         INFOPLIST_KEY_UILaunchStoryboardName: LaunchScreen

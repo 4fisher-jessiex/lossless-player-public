@@ -1,3 +1,4 @@
+// DownloaderKit 模块:联网补全封面/歌词
 import Foundation
 
 /// 联网补全封面/专辑/歌词(任一来源成功即停,失败静默跳过下一家):
@@ -6,39 +7,41 @@ import Foundation
 /// 专辑名先到先得:某来源只有专辑名没封面时保留专辑名,继续找下一家要封面。
 /// 结果缓存到沙盒 Documents/Covers/ 与同名 .lrc;
 /// 匹配状态(专辑名/无结果记录)存 Documents/.match-state.json,避免重复联网。
-enum MetadataMatcher {
+public enum MetadataMatcher {
 
-    struct MatchState: Codable {
-        var album: String?
-        var coverDone: Bool = false   // 已拿到封面(内嵌或缓存)
-        var lyricsDone: Bool = false  // 已拿到歌词(.lrc 或内嵌)
-        var noCover: Bool = false     // 联网查过,没结果,别再重试
-        var noLyrics: Bool = false
+    public struct MatchState: Codable {
+        public var album: String?
+        public var coverDone: Bool = false   // 已拿到封面(内嵌或缓存)
+        public var lyricsDone: Bool = false  // 已拿到歌词(.lrc 或内嵌)
+        public var noCover: Bool = false     // 联网查过,没结果,别再重试
+        public var noLyrics: Bool = false
+        public init() {}
     }
 
-    struct Result {
-        var album: String?
-        var coverData: Data?
-        var gotLyrics: Bool = false
-        var coverSearched: Bool = false
-        var lyricsSearched: Bool = false
+    public struct Result {
+        public var album: String?
+        public var coverData: Data?
+        public var gotLyrics: Bool = false
+        public var coverSearched: Bool = false
+        public var lyricsSearched: Bool = false
+        public init() {}
     }
 
     // MARK: - 路径
 
-    static var documentsURL: URL {
+    public static var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
-    static var coversURL: URL {
+    public static var coversURL: URL {
         let url = documentsURL.appendingPathComponent("Covers", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
-    static func cachedCoverURL(for trackURL: URL) -> URL {
+    public static func cachedCoverURL(for trackURL: URL) -> URL {
         coversURL.appendingPathComponent(
             trackURL.deletingPathExtension().lastPathComponent + ".jpg")
     }
-    static func lrcURL(for trackURL: URL) -> URL {
+    public static func lrcURL(for trackURL: URL) -> URL {
         trackURL.deletingPathExtension().appendingPathExtension("lrc")
     }
     private static var stateURL: URL {
@@ -47,14 +50,14 @@ enum MetadataMatcher {
 
     // MARK: - 状态存取(以文件名为 key)
 
-    static func loadStates() -> [String: MatchState] {
+    public static func loadStates() -> [String: MatchState] {
         guard let data = try? Data(contentsOf: stateURL),
               let states = try? JSONDecoder().decode([String: MatchState].self, from: data)
         else { return [:] }
         return states
     }
 
-    static func saveStates(_ states: [String: MatchState]) {
+    public static func saveStates(_ states: [String: MatchState]) {
         guard let data = try? JSONEncoder().encode(states) else { return }
         try? data.write(to: stateURL, options: .atomic)
     }
@@ -62,7 +65,7 @@ enum MetadataMatcher {
     // MARK: - 单首匹配
 
     /// needCover/needLyrics 由调用方按现状决定;失败静默,返回已拿到的部分
-    static func match(track: Track, needCover: Bool, needLyrics: Bool) async -> Result {
+    public static func match(track: Track, needCover: Bool, needLyrics: Bool) async -> Result {
         var result = Result()
         let artist = track.artist == "未知歌手" ? "" : track.artist
         let title = track.title
@@ -91,12 +94,15 @@ enum MetadataMatcher {
         if needLyrics {
             result.lyricsSearched = true
             // 歌词顺序:LRCLIB → 网易云 → QQ 音乐;每家都清洗+校验后再算成功
-            var lyrics = await lrclibLyrics(track: track)
+            var lyrics = cleanedLyrics(await fetchLyrics(
+                artist: artist, title: title, duration: track.duration))
             if lyrics == nil {
-                lyrics = await neteaseLyrics(track: track)
+                lyrics = cleanedLyrics(await fetchNeteaseLyrics(
+                    artist: artist, title: title, duration: track.duration))
             }
             if lyrics == nil {
-                lyrics = await qqLyrics(track: track)
+                lyrics = cleanedLyrics(await fetchQQLyrics(
+                    artist: artist, title: title, duration: track.duration))
             }
             if let lyrics, !lyrics.isEmpty {
                 try? lyrics.write(to: lrcURL(for: track.url),
@@ -105,34 +111,6 @@ enum MetadataMatcher {
             }
         }
         return result
-    }
-
-    // MARK: - 播放时歌词补全入口(LyricsResolver 逐家试,同步优先)
-
-    static func lrclibLyrics(track: Track) async -> String? {
-        let artist = track.artist == "未知歌手" ? "" : track.artist
-        return cleanedLyrics(await fetchLyrics(
-            artist: artist, title: track.displayTitle,
-            duration: track.duration))
-    }
-
-    static func neteaseLyrics(track: Track) async -> String? {
-        let artist = track.artist == "未知歌手" ? "" : track.artist
-        return cleanedLyrics(await fetchNeteaseLyrics(
-            artist: artist, title: track.displayTitle,
-            duration: track.duration))
-    }
-
-    static func qqLyrics(track: Track) async -> String? {
-        let artist = track.artist == "未知歌手" ? "" : track.artist
-        return cleanedLyrics(await fetchQQLyrics(
-            artist: artist, title: track.displayTitle,
-            duration: track.duration))
-    }
-
-    /// 清洗任意来源歌词(去信息行/校验行数),播放补全共用
-    static func cleaned(_ raw: String?) -> String? {
-        cleanedLyrics(raw)
     }
 
     // MARK: - 封面命中处理
@@ -487,16 +465,28 @@ enum MetadataMatcher {
         var id: String
     }
 
-    /// 网易云歌词请求统一机型 iPhone 16 Pro(QQDevice),不带登录 cookie
+    /// 网易云请求统一机型 iPhone 16 Pro(QQDevice)+ 登录 cookie
     private static var neteaseHeaders: [String: String] {
-        ["Referer": "https://music.163.com",
-         "User-Agent": QQDevice.userAgent]
+        get async {
+            var headers = ["Referer": "https://music.163.com",
+                           "User-Agent": QQDevice.userAgent]
+            if let cookie = await NetEaseStore.shared.cookieHeader {
+                headers["Cookie"] = cookie
+            }
+            return headers
+        }
     }
 
-    /// QQ 歌词请求统一机型 iPhone 16 Pro(QQDevice),不带登录 cookie
+    /// QQ 请求统一机型 iPhone 16 Pro(QQDevice)+ 登录 cookie
     private static var qqHeaders: [String: String] {
-        ["Referer": "https://y.qq.com/",
-         "User-Agent": QQDevice.userAgent]
+        get async {
+            var headers = ["Referer": "https://y.qq.com/",
+                           "User-Agent": QQDevice.userAgent]
+            if let cookie = await QQMusicStore.shared.cookieHeader {
+                headers["Cookie"] = cookie
+            }
+            return headers
+        }
     }
 
     /// 简体名优先查(网易/QQ 库里以简体为主);打分阈值 >=3(同 LRCLIB search),
@@ -514,7 +504,7 @@ enum MetadataMatcher {
                 URLQueryItem(name: "limit", value: "10"),
             ]
             guard let url = components.url,
-                  let data = await download(url, headers: neteaseHeaders),
+                  let data = await download(url, headers: await neteaseHeaders),
                   let json = jsonDictionary(data),
                   let result = json["result"] as? [String: Any],
                   let songs = result["songs"] as? [[String: Any]], !songs.isEmpty
@@ -550,7 +540,7 @@ enum MetadataMatcher {
                     URLQueryItem(name: "tv", value: "-1"),
                 ]
                 guard let lyricURL = lyricComponents.url,
-                      let lyricData = await download(lyricURL, headers: neteaseHeaders),
+                      let lyricData = await download(lyricURL, headers: await neteaseHeaders),
                       let lyricJSON = jsonDictionary(lyricData),
                       let lrc = lyricJSON["lrc"] as? [String: Any],
                       let lyric = lrc["lyric"] as? String,
@@ -579,7 +569,7 @@ enum MetadataMatcher {
                 URLQueryItem(name: "w", value: term),
             ]
             guard let url = components.url,
-                  let data = await download(url, headers: qqHeaders),
+                  let data = await download(url, headers: await qqHeaders),
                   let json = jsonDictionaryAllowingJSONP(data),
                   let dataDict = json["data"] as? [String: Any],
                   let songDict = dataDict["song"] as? [String: Any],
@@ -614,7 +604,7 @@ enum MetadataMatcher {
                     URLQueryItem(name: "nobase64", value: "1"),
                 ]
                 guard let lyricURL = lyricComponents.url,
-                      let lyricData = await download(lyricURL, headers: qqHeaders),
+                      let lyricData = await download(lyricURL, headers: await qqHeaders),
                       let lyricJSON = jsonDictionaryAllowingJSONP(lyricData),
                       let lyric = lyricJSON["lyric"] as? String,
                       let cleaned = cleanedLyrics(decodePossibleBase64(lyric))
@@ -807,7 +797,7 @@ enum MetadataMatcher {
         return variants.map { $0.0.isEmpty ? $0.1 : "\($0.0) \($0.1)" }
     }
 
-    static func toSimplified(_ text: String) -> String {
+    public static func toSimplified(_ text: String) -> String {
         text.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? text
     }
 
