@@ -93,7 +93,7 @@ public final class DownloadListStore: ObservableObject {
         return added
     }
 
-    public static func parse(_ text: String) -> [DownloadListItem] {
+    public nonisolated static func parse(_ text: String) -> [DownloadListItem] {
         var result: [DownloadListItem] = []
         for rawLine in text.components(separatedBy: .newlines) {
             var line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -197,7 +197,7 @@ public final class DownloadListStore: ObservableObject {
 
     /// 在服务器搜索结果里挑最像清单条目的那首:
     /// 歌名规范化后相等优先,其次互相包含;歌手对上再加分。
-    static func bestMatch(for item: DownloadListItem,
+    nonisolated static func bestMatch(for item: DownloadListItem,
                           in candidates: [SourceTrack]) -> SourceTrack? {
         let wantTitle = normalize(item.title)
         let wantArtist = normalize(item.artist)
@@ -227,7 +227,7 @@ public final class DownloadListStore: ObservableObject {
         return best?.track
     }
 
-    public static func normalize(_ s: String) -> String {
+    public nonisolated static func normalize(_ s: String) -> String {
         s.lowercased().unicodeScalars
             .filter { CharacterSet.alphanumerics.contains($0) }
             .map(String.init).joined()
