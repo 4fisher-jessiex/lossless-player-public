@@ -167,8 +167,8 @@ public enum RepeatMode: Int, CaseIterable {
 
 public func formatTime(_ seconds: TimeInterval) -> String {
     guard seconds.isFinite, seconds >= 0 else { return "0:00" }
-    public let total = Int(seconds.rounded())
-    public let m = total / 60
-    public let s = total % 60
+    let total = Int(seconds.rounded())
+    let m = total / 60
+    let s = total % 60
     return String(format: "%d:%02d", m, s)
 }
