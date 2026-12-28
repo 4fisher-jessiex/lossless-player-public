@@ -25,6 +25,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         DEFINES_MODULE: "YES"
+        GENERATE_INFOPLIST_FILE: "YES"
         SKIP_INSTALL: "YES"
         # Release 剥符号:不剥的话符号表占二进制一半多
         DEPLOYMENT_POSTPROCESSING: "YES"
