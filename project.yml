@@ -29,7 +29,7 @@ targets:
         # Release 剥符号:不剥的话符号表占二进制一半多
         DEPLOYMENT_POSTPROCESSING: "YES"
         STRIP_INSTALLED_PRODUCT: "YES"
-        STRIP_STYLE: all
+        STRIP_STYLE: debugging
         COPY_PHASE_STRIP: "YES"
   LosslessPlayer:
     type: application
