@@ -1008,12 +1008,12 @@ struct SettingsView: View {
                         Label("浏览服务器曲库", systemImage: "music.note.list")
                             .foregroundStyle(Color(.label))
                     }
-                    NavigationLink {
-                        DownloadListView()
-                    } label: {
-                        Label("清单下载(自动/手动)", systemImage: "list.bullet.rectangle")
-                            .foregroundStyle(Color(.label))
-                    }
+                }
+                NavigationLink {
+                    DownloadListView()
+                } label: {
+                    Label("清单下载(自动/手动)", systemImage: "list.bullet.rectangle")
+                        .foregroundStyle(Color(.label))
                 }
             } header: {
                 Text("私人服务器")
